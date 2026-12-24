@@ -557,9 +557,7 @@ class Context:
     _clients: dict = field(default_factory=dict)
 
     @classmethod
-    def build(
-        cls, group: str, region: str | None, expect: str | None, now: datetime, profile: str | None = None
-    ) -> Context:
+    def build(cls, group: str, region: str | None, now: datetime, profile: str | None = None) -> Context:
         if not GROUP_PATTERN.fullmatch(group) or group == "default":
             raise Refused(f"--group {group!r}: use the module's name, 1 to 40 letters, digits, hyphens or underscores")
         if profile == "":
@@ -572,18 +570,7 @@ class Context:
             raise Refused("no Region: pass --region or set AWS_REGION")
         profile = profile or profile_used(session)
         caller = session.client("sts", region_name=region).get_caller_identity()
-        self = cls(session, region, caller["Account"], caller["Arn"].split(":")[1], group, now, profile)
-        if expect is not None:
-            account, slash, want_region = expect.partition("/")
-            if not re.fullmatch(r"[0-9]{12}", account, re.ASCII):
-                raise Refused(f"--account {expect!r} does not start with a 12-digit account ID")
-            if slash and not want_region:
-                raise Refused(f"--account {expect!r} has a slash and no Region after it")
-            if account != self.account:
-                raise Refused(f"these credentials are for account {self.account}, not {account}")
-            if slash and want_region != self.region:
-                raise Refused(f"the Region is {self.region}, not {want_region}")
-        return self
+        return cls(session, region, caller["Account"], caller["Arn"].split(":")[1], group, now, profile)
 
     def client(self, service: str):
         if service not in self._clients:
@@ -600,9 +587,9 @@ class Context:
 
 
 def cancel_command(ctx: Context, kind: ResourceType, name: str, group: str | None = None) -> str:
-    """The whole command, so a pasted copy acts on the same account, Region and group."""
+    """The whole command, so a pasted copy uses the same profile, Region and group."""
     group = group or ctx.group
-    where = ["--type", kind.key, "--group", group, "--region", ctx.region, "--account", ctx.account]
+    where = ["--type", kind.key, "--group", group, "--region", ctx.region]
     if ctx.profile:
         where += ["--profile", ctx.profile]
     return shlex.join(["expire-once", "cancel", name, *where, "--yes"])
@@ -1408,11 +1395,6 @@ def build_parser() -> argparse.ArgumentParser:
     common = parser(add_help=False)
     common.add_argument("--group", default="expire-once", help="the module's name (default: expire-once)")
     chain.add_aws_args(common)
-    common.add_argument(
-        "--account",
-        metavar="ID[/REGION]",
-        help="refuse unless the credentials are for this account, and this Region if given",
-    )
     yes = parser(add_help=False)
     yes.add_argument("--yes", action="store_true", help="do it; without this the command only prints")
     zone = parser(add_help=False)
@@ -1453,7 +1435,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None, now: datetime | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        ctx = Context.build(args.group, args.region, args.account, now or datetime.now(UTC), args.profile)
+        ctx = Context.build(args.group, args.region, now or datetime.now(UTC), args.profile)
         return args.run(ctx, args)
     except Refused as refusal:
         for reason in refusal.args:

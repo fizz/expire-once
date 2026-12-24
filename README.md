@@ -96,8 +96,6 @@ Exit code 1 never comes from expire-once. It means uv or Python failed before th
 
 Every command goes to the same account and Region as your `aws` command: `--profile` or `AWS_PROFILE`, and `--region`, then `AWS_REGION`, then `AWS_DEFAULT_REGION`, then the profile. If you type `--profile` and `AWS_REGION` disagrees with it, `AWS_REGION` wins, as it does for `aws`, and a warning says so. The one difference from `aws` is a Region left over from another partition, such as a commercial Region with a GovCloud profile: the profile's own Region wins.
 
-`--account ID` is a check for scripts: the command refuses when the credentials are for another account. `--account ID/REGION` checks the Region too. An empty value is refused, not ignored, so `--account "$ACCOUNT"` with `ACCOUNT` unset stops.
-
 `WHEN` is an ISO 8601 date or time, in UTC: `2027-01-15` means noon, and `2027-01-15T18:00` is a time. Add an offset to give your own: `2027-01-15T12:00-06:00`. Anything else is refused. If you prefer a time zone name, leave the offset off and add `--tz America/Chicago`. `--on WHEN` works too, as in v1.
 
 It refuses:
@@ -298,7 +296,9 @@ On 2026-11-24, with the same RDS target, trust policy and self-delete made by ha
 
 `dry-run` is now `self-test`, because it never was a dry run. Its made-up RDS names start with `expire-once-self-test-` now, so apply the v2 module before you run it. The v1 role denies those names. Schedules and tags made with v1 work as before.
 
-v1 refused to run when `AWS_REGION` and the profile gave different Regions. v2 uses `AWS_REGION`, as `aws` does, and warns only if you typed `--profile`. In a script, `--account ID/REGION` still stops the command in any other account or Region.
+v1 refused to run when `AWS_REGION` and the profile gave different Regions. v2 uses `AWS_REGION`, as `aws` does, and warns only if you typed `--profile`.
+
+`--account` is gone, so take it out of your scripts. Every plan prints the account and Region it uses.
 
 `list` and `verify` now read volumes, so anyone who runs them needs `ec2:DescribeVolumes`. It is in `operator_policy_json`.
 

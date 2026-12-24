@@ -47,7 +47,7 @@ FIRES = datetime(2026, 4, 1, 18, 0, tzinfo=UTC)
 EXPIRY = "expire-once@2026-04-01T18:00:00Z"
 SNAP = "app-db-final"
 READS = ("Describe", "Get", "List", "Lookup")
-UNDO = f"expire-once cancel {SNAP} --type rds-snapshot --group expire-once --region {REGION} --account {ACCOUNT} --yes"
+UNDO = f"expire-once cancel {SNAP} --type rds-snapshot --group expire-once --region {REGION} --yes"
 
 
 def load_cli():
@@ -519,30 +519,17 @@ def test_refuses_a_tag_under_another_spelling(world, refused):
     refused(f"already has the tag Expire-Once={EXPIRY}", name="tagged")
 
 
-def test_refuses_the_wrong_account(refused):
-    refused(f"for account {ACCOUNT}, not 999988887777", "--account", "999988887777")
+def test_has_no_account_flag(world):
+    with pytest.raises(SystemExit) as stop:
+        world.expire("--account", ACCOUNT, "--yes")
+    assert stop.value.code == 2
+    assert world.writes() == [] and world.schedules() == []
 
 
-def test_refuses_the_wrong_region(refused):
-    refused("the Region is us-east-1, not us-gov-east-1", "--account", f"{ACCOUNT}/us-gov-east-1")
-
-
-@pytest.mark.parametrize(
-    ("value", "reason"),
-    [
-        ("", "does not start with a 12-digit account ID"),
-        (" ", "does not start with a 12-digit account ID"),
-        ("/us-east-1", "does not start with a 12-digit account ID"),
-        ("12345678901", "does not start with a 12-digit account ID"),
-        (f"{ACCOUNT}/", "has a slash and no Region after it"),
-    ],
-)
-def test_refuses_an_account_that_checks_nothing(refused, value, reason):
-    refused(reason, "--account", value)
-
-
-def test_accepts_the_right_account_and_region(world):
-    assert world.expire("--account", f"{ACCOUNT}/{REGION}") == cli.PLAN_ONLY
+def test_the_plan_names_the_account_and_the_region(world, capsys):
+    assert world.expire() == cli.PLAN_ONLY
+    shown = capsys.readouterr().out
+    assert f"account   {ACCOUNT} (aws)" in shown and f"region    {REGION}" in shown
 
 
 @pytest.fixture
@@ -560,20 +547,20 @@ def profiles(world, monkeypatch, tmp_path):
 
 def test_the_profile_flag_gives_the_credentials_and_the_region(profiles, monkeypatch):
     monkeypatch.setenv("AWS_PROFILE", "east")
-    ctx = cli.Context.build("expire-once", None, None, NOW, "west")
+    ctx = cli.Context.build("expire-once", None, NOW, "west")
     assert ctx.region == "us-west-2"
     assert ctx.session.get_credentials().access_key == "key-west"
 
 
 def test_the_region_flag_wins_over_the_profile(profiles):
-    ctx = cli.Context.build("expire-once", "us-east-1", None, NOW, "west")
+    ctx = cli.Context.build("expire-once", "us-east-1", NOW, "west")
     assert ctx.region == "us-east-1"
     assert ctx.session.get_credentials().access_key == "key-west"
 
 
 def test_aws_region_wins_over_the_profile_and_says_so(profiles, monkeypatch, caplog):
     monkeypatch.setenv("AWS_REGION", "us-east-1")
-    ctx = cli.Context.build("expire-once", None, None, NOW, "west")
+    ctx = cli.Context.build("expire-once", None, NOW, "west")
     assert ctx.region == "us-east-1"
     assert ctx.session.get_credentials().access_key == "key-west"
     assert "profile west is set to us-west-2, but AWS_REGION=us-east-1 wins" in caplog.text
@@ -583,7 +570,7 @@ def test_aws_profile_gives_the_credentials_and_the_region(profiles, monkeypatch)
     monkeypatch.delenv("AWS_ACCESS_KEY_ID")
     monkeypatch.setenv("AWS_PROFILE", "west")
     monkeypatch.setenv("AWS_DEFAULT_PROFILE", "east")
-    ctx = cli.Context.build("expire-once", None, None, NOW)
+    ctx = cli.Context.build("expire-once", None, NOW)
     assert ctx.region == "us-west-2"
     assert ctx.session.get_credentials().access_key == "key-west"
 
@@ -677,7 +664,7 @@ def test_refuses_a_swapped_or_empty_date(world, words, capsys):
     assert world.writes() == [] and world.schedules() == []
 
 
-@pytest.mark.parametrize("flag", ["--y", "--ye", "--acc", "--o"])
+@pytest.mark.parametrize("flag", ["--y", "--ye", "--reg", "--o"])
 def test_refuses_an_abbreviated_flag(world, flag):
     argv = ["rds-snapshot", SNAP, WHEN, flag] + ([] if flag in ("--y", "--ye") else [ACCOUNT])
     with pytest.raises(SystemExit) as stop:
@@ -691,7 +678,7 @@ def test_refuses_expired_credentials(world, monkeypatch, capsys):
         raise aws_error("ExpiredToken")
 
     monkeypatch.setattr(cli.Context, "build", expired)
-    assert world.expire("--yes", "--account", ACCOUNT) == cli.REFUSED
+    assert world.expire("--yes") == cli.REFUSED
     assert "refused: the credentials have expired" in capsys.readouterr().err
 
 
@@ -713,12 +700,12 @@ def test_refuses_without_a_region(world, monkeypatch, capsys):
 def test_reads_aws_region(world, monkeypatch):
     monkeypatch.delenv("AWS_DEFAULT_REGION")
     monkeypatch.setenv("AWS_REGION", "us-west-2")
-    assert cli.Context.build("expire-once", None, None, NOW).region == "us-west-2"
+    assert cli.Context.build("expire-once", None, NOW).region == "us-west-2"
 
 
 def test_aws_region_wins_over_aws_default_region(world, monkeypatch):
     monkeypatch.setenv("AWS_REGION", "us-west-2")
-    assert cli.Context.build("expire-once", None, None, NOW).region == "us-west-2"
+    assert cli.Context.build("expire-once", None, NOW).region == "us-west-2"
 
 
 def test_the_region_flag_wins(world, monkeypatch):
@@ -1417,7 +1404,7 @@ def test_verify_reports_a_schedule_that_only_looks_like_a_self_test(world, capsy
 def test_verify_reports_a_schedule_that_differs_from_the_self_test(world, capsys):
     """A reserved name and a self-test description, but with retries: not what self-test makes, so it is checked."""
     kind, name = cli.TYPES["rds-snapshot"], "expire-once-self-test-000000000000"
-    ctx = cli.Context.build("expire-once", None, None, NOW)
+    ctx = cli.Context.build("expire-once", None, NOW)
     role = f"arn:aws:iam::{ACCOUNT}:role/expire-once-delete-{REGION}"
     title, record = cli.schedule_name(kind, name), cli.self_test_record(kind, "0" * 8)
     world.scheduler.create_schedule(
@@ -1503,7 +1490,7 @@ def test_verify_reads_every_rds_page(world, capsys):
 def test_verify_reads_every_schedule_page(world, capsys):
     kind = cli.TYPES["rds-snapshot"]
     role = f"arn:aws:iam::{ACCOUNT}:role/expire-once-delete-{REGION}"
-    ctx = cli.Context.build("expire-once", None, None, NOW)
+    ctx = cli.Context.build("expire-once", None, NOW)
     for number in range(120):
         name = f"gone-{number:03}"
         title = cli.schedule_name(kind, name)

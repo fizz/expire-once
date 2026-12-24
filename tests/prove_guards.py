@@ -209,17 +209,7 @@ CLI = [
         "refuses_a_time_the_clocks_skip",
     ),
     ("no doubled local time", "if first != second:", NEVER, "refuses_a_time_that_happens_twice"),
-    # The account, the Region and the group.
-    ("the right account", "if account != self.account:", NEVER, "refuses_the_wrong_account"),
-    ("the right Region", "if slash and want_region != self.region:", NEVER, "refuses_the_wrong_region"),
-    (
-        "an account ID to check",
-        'if not re.fullmatch(r"[0-9]{12}", account, re.ASCII):',
-        NEVER,
-        "refuses_an_account_that_checks_nothing",
-    ),
-    ("a Region after the slash", "if slash and not want_region:", NEVER, "refuses_an_account_that_checks_nothing"),
-    ("an empty --account checks", "if expect is not None:", "if expect:", "refuses_an_account_that_checks_nothing"),
+    # The profile, the Region and the group.
     ("no abbreviated flags", "help=text, allow_abbrev=False)", "help=text)", "refuses_an_abbreviated_flag"),
     (
         "AWS_REGION is read",
@@ -418,7 +408,7 @@ CLI = [
     ),
     (
         "the undo names where",
-        'where = ["--type", kind.key, "--group", group, "--region", ctx.region, "--account", ctx.account]',
+        'where = ["--type", kind.key, "--group", group, "--region", ctx.region]',
         'where = ["--type", kind.key]',
         "schedules_and_reads_back",
     ),
