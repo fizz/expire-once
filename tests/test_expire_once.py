@@ -2,6 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #     "boto3==1.44.10",
+#     "dont-break-the-chain==1.0.0",
 #     "tzdata==2026.6",
 #     "pytest==9.2.0",
 #     "moto[cloudwatch,ec2,iam,rds,scheduler,sns,sts]==5.2.6",
@@ -46,10 +47,7 @@ FIRES = datetime(2026, 4, 1, 18, 0, tzinfo=UTC)
 EXPIRY = "expire-once@2026-04-01T18:00:00Z"
 SNAP = "app-db-final"
 READS = ("Describe", "Get", "List", "Lookup")
-UNDO = (
-    f"expire-once cancel {SNAP} --type rds-snapshot --group expire-once"
-    f" --region {REGION} --account {ACCOUNT}/{REGION} --yes"
-)
+UNDO = f"expire-once cancel {SNAP} --type rds-snapshot --group expire-once --region {REGION} --account {ACCOUNT} --yes"
 
 
 def load_cli():
@@ -68,7 +66,7 @@ class World:
 
     def __init__(self):
         self.calls, self.before, self.after, self.stubs, self.hooks = [], {}, {}, {}, {}
-        self.params, self.volume = [], None
+        self.params, self.volume, self.volume_fields = [], None, {}
         self.rds = boto3.client("rds", REGION)
         self.ec2 = boto3.client("ec2", REGION)
         self.scheduler = boto3.client("scheduler", REGION)
@@ -161,6 +159,29 @@ class World:
         (row,) = self.ec2.describe_snapshots(SnapshotIds=[snap])["Snapshots"]
         return {tag["Key"]: tag["Value"] for tag in row.get("Tags", [])}
 
+    def ebs_volume(self, tags=None):
+        rows = [{"Key": key, "Value": value} for key, value in (tags or {}).items()]
+        spec = [{"ResourceType": "volume", "Tags": rows}] if rows else []
+        return self.ec2.create_volume(AvailabilityZone=f"{REGION}a", Size=8, TagSpecifications=spec)["VolumeId"]
+
+    def real_volume(self, row):
+        """EC2 returns these three for every volume, and moto 5.2.6 returns none of them."""
+        row["VolumeArn"] = f"arn:aws:ec2:{REGION}:{ACCOUNT}:volume/{row['VolumeId']}"
+        row["OwnerId"] = ACCOUNT
+        row["Operator"] = {"Managed": False}
+        row.update(self.volume_fields)
+
+    def volume_tags(self, volume):
+        (row,) = self.ec2.describe_volumes(VolumeIds=[volume])["Volumes"]
+        return {tag["Key"]: tag["Value"] for tag in row.get("Tags", [])}
+
+    def attach(self, volume):
+        image = self.ec2.register_image(Name="app", RootDeviceName="/dev/xvda")["ImageId"]
+        zone = {"AvailabilityZone": f"{REGION}a"}
+        made = self.ec2.run_instances(ImageId=image, MinCount=1, MaxCount=1, Placement=zone)
+        instance = made["Instances"][0]["InstanceId"]
+        self.ec2.attach_volume(VolumeId=volume, InstanceId=instance, Device="/dev/xvdf")
+
     def schedules(self, group="expire-once"):
         pages = self.scheduler.get_paginator("list_schedules").paginate(GroupName=group)
         names = [row["Name"] for page in pages for row in page["Schedules"]]
@@ -184,9 +205,12 @@ class World:
             if model.name in self.before:
                 raise self.before[model.name]
 
-        def finish(model, **_):
+        def finish(model, parsed, **_):
             if model.name in self.after:
                 raise self.after[model.name]
+            if model.name == "DescribeVolumes":
+                for row in parsed.get("Volumes", []):
+                    self.real_volume(row)
 
         client.meta.events.register("provide-client-params.*.*", record)
         client.meta.events.register("after-call.*.*", finish)
@@ -196,7 +220,7 @@ class World:
         return cli.main(list(argv), now=now)
 
     def expire(self, *extra, name=SNAP, on=WHEN, now=NOW, kind="rds-snapshot"):
-        return self.run(kind, name, "--on", on, *extra, now=now)
+        return self.run(kind, name, on, *extra, now=now)
 
 
 def aws_error(code, operation="Op"):
@@ -521,9 +545,141 @@ def test_accepts_the_right_account_and_region(world):
     assert world.expire("--account", f"{ACCOUNT}/{REGION}") == cli.PLAN_ONLY
 
 
+@pytest.fixture
+def profiles(world, monkeypatch, tmp_path):
+    """Two profiles with their own keys and Regions, next to the credentials in the environment."""
+    config = tmp_path / "config"
+    config.write_text(
+        "[profile east]\nregion = us-east-1\naws_access_key_id = key-east\naws_secret_access_key = testing\n"
+        "[profile west]\nregion = us-west-2\naws_access_key_id = key-west\naws_secret_access_key = testing\n"
+    )
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.delenv("AWS_DEFAULT_REGION")
+    return world
+
+
+def test_the_profile_flag_gives_the_credentials_and_the_region(profiles, monkeypatch):
+    monkeypatch.setenv("AWS_PROFILE", "east")
+    ctx = cli.Context.build("expire-once", None, None, NOW, "west")
+    assert ctx.region == "us-west-2"
+    assert ctx.session.get_credentials().access_key == "key-west"
+
+
+def test_the_region_flag_wins_over_the_profile(profiles):
+    ctx = cli.Context.build("expire-once", "us-east-1", None, NOW, "west")
+    assert ctx.region == "us-east-1"
+    assert ctx.session.get_credentials().access_key == "key-west"
+
+
+def test_aws_region_wins_over_the_profile_and_says_so(profiles, monkeypatch, caplog):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    ctx = cli.Context.build("expire-once", None, None, NOW, "west")
+    assert ctx.region == "us-east-1"
+    assert ctx.session.get_credentials().access_key == "key-west"
+    assert "profile west is set to us-west-2, but AWS_REGION=us-east-1 wins" in caplog.text
+
+
+def test_aws_profile_gives_the_credentials_and_the_region(profiles, monkeypatch):
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID")
+    monkeypatch.setenv("AWS_PROFILE", "west")
+    monkeypatch.setenv("AWS_DEFAULT_PROFILE", "east")
+    ctx = cli.Context.build("expire-once", None, None, NOW)
+    assert ctx.region == "us-west-2"
+    assert ctx.session.get_credentials().access_key == "key-west"
+
+
+def test_the_undo_names_the_profile_from_the_environment(profiles, monkeypatch, capsys):
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID")
+    monkeypatch.setenv("AWS_PROFILE", "east")
+    assert profiles.expire("--yes") == cli.DONE
+    assert UNDO.replace(" --yes", " --profile east --yes") in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ["AWS_ACCESS_KEY_ID", "AWS_WEB_IDENTITY_TOKEN_FILE"])
+def test_the_undo_does_not_name_a_profile_that_was_not_used(profiles, monkeypatch, name):
+    """Credentials in the environment win over AWS_PROFILE, so the profile can be another account."""
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID")
+    monkeypatch.setenv(name, "set")
+    monkeypatch.setenv("AWS_PROFILE", "east")
+    assert cli.profile_used(cli.chain.session()) is None
+
+
+def test_the_undo_names_the_profile(profiles, capsys):
+    assert profiles.expire("--yes", "--profile", "east") == cli.DONE
+    assert UNDO.replace(" --yes", " --profile east --yes") in capsys.readouterr().out
+
+
+def test_the_undo_works_as_printed(profiles, capsys):
+    assert profiles.expire("--yes", "--profile", "east") == cli.DONE
+    undo = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("undo"))
+    assert profiles.run(*undo.split()[2:]) == cli.DONE
+    assert profiles.tag() is None and profiles.schedules() == []
+
+
+def test_refuses_an_empty_profile_flag(refused):
+    refused("--profile is empty", "--profile", "")
+
+
+def test_a_profile_that_does_not_exist_stops_the_run(world, capsys):
+    assert world.expire("--yes", "--profile", "nobody") == cli.REFUSED
+    assert "nobody" in capsys.readouterr().err
+    assert world.writes() == [] and world.schedules() == []
+
+
+@pytest.mark.parametrize("command", [*cli.TYPES, "list", "cancel", "verify", "self-test"])
+def test_every_command_takes_a_profile(command):
+    extra = dict.fromkeys(cli.TYPES, [SNAP, WHEN]) | {"cancel": [SNAP]}
+    argv = [command, *extra.get(command, []), "--profile", "west"]
+    assert cli.build_parser().parse_args(argv).profile == "west"
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        [SNAP, WHEN, "--yes"],
+        [SNAP, "--yes", WHEN],
+        ["--yes", SNAP, WHEN],
+        [SNAP, "--on", WHEN, "--yes"],
+        ["--on", WHEN, "--yes", SNAP],
+        [SNAP, "--yes", f"--on={WHEN}"],
+    ],
+)
+def test_the_date_follows_the_name_or_the_on_flag(world, words):
+    assert world.run("rds-snapshot", *words) == cli.DONE
+    (made,) = world.schedules()
+    assert made["ScheduleExpression"] == f"at({WHEN}:00)"
+
+
+def test_an_offset_in_the_date_is_shown_in_utc(world, capsys):
+    assert world.run("rds-snapshot", SNAP, "2026-04-01T12:00-06:00") == cli.PLAN_ONLY
+    assert "deletes   2026-04-01 18:00 UTC\n" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("words", [[SNAP, WHEN, "--on", WHEN], ["--on", WHEN, SNAP, WHEN]])
+def test_refuses_two_dates(world, words, capsys):
+    assert world.run("rds-snapshot", *words, "--yes") == cli.REFUSED
+    assert "two dates" in capsys.readouterr().err
+    assert world.writes() == [] and world.schedules() == []
+
+
+@pytest.mark.parametrize("words", [[SNAP], [WHEN], ["--on", WHEN]])
+def test_refuses_a_missing_name_or_date(world, words):
+    with pytest.raises(SystemExit) as stop:
+        world.run("rds-snapshot", *words, "--yes")
+    assert stop.value.code == 2
+    assert world.writes() == [] and world.schedules() == []
+
+
+@pytest.mark.parametrize("words", [[WHEN, SNAP], [SNAP, ""], [SNAP, "--on", ""]])
+def test_refuses_a_swapped_or_empty_date(world, words, capsys):
+    assert world.run("rds-snapshot", *words, "--yes") == cli.REFUSED
+    assert "cannot read" in capsys.readouterr().err
+    assert world.writes() == [] and world.schedules() == []
+
+
 @pytest.mark.parametrize("flag", ["--y", "--ye", "--acc", "--o"])
 def test_refuses_an_abbreviated_flag(world, flag):
-    argv = ["rds-snapshot", SNAP, "--on", WHEN, flag] + ([] if flag in ("--y", "--ye") else [ACCOUNT])
+    argv = ["rds-snapshot", SNAP, WHEN, flag] + ([] if flag in ("--y", "--ye") else [ACCOUNT])
     with pytest.raises(SystemExit) as stop:
         world.run(*argv)
     assert stop.value.code == 2
@@ -557,12 +713,12 @@ def test_refuses_without_a_region(world, monkeypatch, capsys):
 def test_reads_aws_region(world, monkeypatch):
     monkeypatch.delenv("AWS_DEFAULT_REGION")
     monkeypatch.setenv("AWS_REGION", "us-west-2")
-    assert cli.resolve_region(None) == "us-west-2"
+    assert cli.Context.build("expire-once", None, None, NOW).region == "us-west-2"
 
 
-def test_refuses_when_aws_region_and_the_default_disagree(world, monkeypatch, refused):
+def test_aws_region_wins_over_aws_default_region(world, monkeypatch):
     monkeypatch.setenv("AWS_REGION", "us-west-2")
-    refused("AWS_REGION is us-west-2 but AWS_DEFAULT_REGION or the profile says us-east-1: pass --region")
+    assert cli.Context.build("expire-once", None, None, NOW).region == "us-west-2"
 
 
 def test_the_region_flag_wins(world, monkeypatch):
@@ -690,8 +846,8 @@ def test_refuses_a_row_with_another_name(world, refused, monkeypatch):
 
 
 def test_refuses_a_reserved_name(world, refused):
-    world.snapshot("expire-once-dry-run-mine")
-    refused("reserved for the dry run", name="expire-once-dry-run-mine")
+    world.snapshot("expire-once-self-test-mine")
+    refused("reserved for the self-test", name="expire-once-self-test-mine")
 
 
 @pytest.mark.parametrize(
@@ -1055,7 +1211,7 @@ def test_cancel_after_the_fire_time_says_to_look_again(world, capsys):
     world.expire("--yes")
     capsys.readouterr()
     assert world.run("cancel", SNAP, "--yes", now=FIRES + timedelta(minutes=10)) == cli.DONE
-    assert "look at the snapshot again after 2026-04-01 19:00 UTC" in capsys.readouterr().out
+    assert "look at it again after 2026-04-01 19:00 UTC" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------- verify
@@ -1145,7 +1301,7 @@ def test_verify_reports_a_schedule_that_disagrees(world, capsys):
     assert "WRONG SCHEDULE" in shown
     for part in ("State is DISABLED", "at(2027-01-01", "FLEXIBLE", "Target.Input", "ActionAfterCompletion"):
         assert part in shown
-    assert "does not record which snapshot" in shown
+    assert "does not record what it was made for" in shown
 
 
 @pytest.mark.parametrize(
@@ -1241,14 +1397,14 @@ def test_verify_points_at_another_group(world, capsys):
 
 
 def test_verify_reports_a_reserved_name(world, capsys):
-    world.snapshot("expire-once-dry-run-real")
+    world.snapshot("expire-once-self-test-real")
     assert world.run("verify") == cli.FOUND
-    assert "expire-once-dry-run-real: RESERVED NAME" in capsys.readouterr().out
+    assert "expire-once-self-test-real: RESERVED NAME" in capsys.readouterr().out
 
 
-def test_verify_reports_a_schedule_that_only_looks_like_a_dry_run(world, capsys):
+def test_verify_reports_a_schedule_that_only_looks_like_a_self_test(world, capsys):
     world.scheduler.create_schedule(
-        Name="expire-once-dry-run-lambda",
+        Name="expire-once-self-test-lambda",
         GroupName="expire-once",
         ScheduleExpression="rate(1 day)",
         FlexibleTimeWindow={"Mode": "OFF"},
@@ -1258,12 +1414,12 @@ def test_verify_reports_a_schedule_that_only_looks_like_a_dry_run(world, capsys)
     assert "UNKNOWN" in capsys.readouterr().out
 
 
-def test_verify_reports_a_schedule_that_differs_from_the_dry_run(world, capsys):
-    """A reserved name and a dry-run description, but with retries: not what dry-run makes, so it is checked."""
-    kind, name = cli.TYPES["rds-snapshot"], "expire-once-dry-run-000000000000"
+def test_verify_reports_a_schedule_that_differs_from_the_self_test(world, capsys):
+    """A reserved name and a self-test description, but with retries: not what self-test makes, so it is checked."""
+    kind, name = cli.TYPES["rds-snapshot"], "expire-once-self-test-000000000000"
     ctx = cli.Context.build("expire-once", None, None, NOW)
     role = f"arn:aws:iam::{ACCOUNT}:role/expire-once-delete-{REGION}"
-    title, record = cli.schedule_name(kind, name), cli.dry_run_record(kind, "0" * 8)
+    title, record = cli.schedule_name(kind, name), cli.self_test_record(kind, "0" * 8)
     world.scheduler.create_schedule(
         **cli.schedule_request(ctx, kind, name, NOW + timedelta(hours=1), role, cli.RETRIES, title, record)
     )
@@ -1377,7 +1533,7 @@ def test_list_shows_a_schedule_with_no_tag(world, capsys):
     assert f"rds-snapshot {SNAP}" in shown and "tag     none" in shown and "total     1" in shown
 
 
-# --------------------------------------------------------------------- dry run
+# --------------------------------------------------------------------- self-test
 
 
 class Trail:
@@ -1404,9 +1560,9 @@ class Trail:
 
 
 @pytest.fixture
-def dry_name(monkeypatch):
+def made_up_name(monkeypatch):
     monkeypatch.setattr(cli.secrets, "token_hex", lambda size: "ab" * size)
-    return "expire-once-dry-run-" + "ab" * 6
+    return "expire-once-self-test-" + "ab" * 6
 
 
 def fire(world, monkeypatch, alarm=True, during=None):
@@ -1432,93 +1588,93 @@ def event(name, code, message="from the test"):
     return {"errorCode": code, "errorMessage": f"{message} {name}", "requestParameters": None}
 
 
-def test_dry_run_passes_on_not_found(world, monkeypatch, dry_name, capsys):
+def test_self_test_passes_on_not_found(world, monkeypatch, made_up_name, capsys):
     seen = []
 
     def during():
         (made,) = world.schedules()
         seen.append((made["ScheduleExpression"], made["Target"]["RetryPolicy"], world.run("verify")))
 
-    Trail(world, None, None, event(dry_name, "DBSnapshotNotFoundFault"))
+    Trail(world, None, None, event(made_up_name, "DBSnapshotNotFoundFault"))
     fire(world, monkeypatch, during=during)
-    assert world.run("dry-run", "--yes") == cli.DONE
+    assert world.run("self-test", "--yes") == cli.DONE
     assert world.writes() == ["CreateSchedule"]
     assert "passed" in capsys.readouterr().out
     # Three minutes out, no retries, and verify does not report it while it runs.
     assert seen == [("at(2026-03-02T12:03:00)", cli.NO_RETRIES, cli.DONE)]
 
 
-def test_verify_reports_a_stuck_dry_run(world, monkeypatch, dry_name, capsys):
+def test_verify_reports_a_stuck_self_test(world, monkeypatch, made_up_name, capsys):
     seen = []
     Trail(world, None, None)
     monkeypatch.setattr(cli.time, "sleep", lambda _: seen.append(world.run("verify", now=NOW + timedelta(minutes=9))))
     monkeypatch.setattr(cli.time, "monotonic", iter([0, 0, 10_000]).__next__)
-    world.run("dry-run", "--yes", "--wait", "1")
+    world.run("self-test", "--yes", "--wait", "1")
     assert seen == [cli.FOUND]
-    assert f"{dry_name}: STUCK DRY RUN" in capsys.readouterr().out
+    assert f"{made_up_name}: STUCK SELF-TEST" in capsys.readouterr().out
 
 
-def test_dry_run_fails_on_access_denied(world, monkeypatch, dry_name, capsys):
-    Trail(world, None, None, event(dry_name, "AccessDenied", "not authorized to perform rds:DeleteDBSnapshot on"))
+def test_self_test_fails_on_access_denied(world, monkeypatch, made_up_name, capsys):
+    Trail(world, None, None, event(made_up_name, "AccessDenied", "not authorized to perform rds:DeleteDBSnapshot on"))
     fire(world, monkeypatch)
-    assert world.run("dry-run", "--yes") == cli.FOUND
+    assert world.run("self-test", "--yes") == cli.FOUND
     shown = capsys.readouterr().out
     assert "FAILED" in shown and "AccessDenied" in shown
 
 
-def test_dry_run_needs_the_alarm(world, monkeypatch, dry_name, capsys):
-    Trail(world, None, None, event(dry_name, "DBSnapshotNotFoundFault"), None)
+def test_self_test_needs_the_alarm(world, monkeypatch, made_up_name, capsys):
+    Trail(world, None, None, event(made_up_name, "DBSnapshotNotFoundFault"), None)
     fire(world, monkeypatch, alarm=False)
-    assert world.run("dry-run", "--yes", "--wait", "15") == cli.FOUND
+    assert world.run("self-test", "--yes", "--wait", "15") == cli.FOUND
     assert "alarm     not seen" in capsys.readouterr().out
 
 
-def test_dry_run_needs_its_own_event(world, monkeypatch, dry_name, capsys):
-    other = event("expire-once-dry-run-000000000000", "DBSnapshotNotFoundFault")
+def test_self_test_needs_its_own_event(world, monkeypatch, made_up_name, capsys):
+    other = event("expire-once-self-test-000000000000", "DBSnapshotNotFoundFault")
     Trail(world, None, other, other, other)
     fire(world, monkeypatch)
-    assert world.run("dry-run", "--yes", "--wait", "15") == cli.FOUND
+    assert world.run("self-test", "--yes", "--wait", "15") == cli.FOUND
     assert "call      not seen" in capsys.readouterr().out
 
 
-def test_dry_run_reads_every_cloudtrail_page(world, monkeypatch, dry_name):
-    other = event("expire-once-dry-run-000000000000", "DBSnapshotNotFoundFault")
-    Trail(world, None, None, [[other], [event(dry_name, "DBSnapshotNotFoundFault")]])
+def test_self_test_reads_every_cloudtrail_page(world, monkeypatch, made_up_name):
+    other = event("expire-once-self-test-000000000000", "DBSnapshotNotFoundFault")
+    Trail(world, None, None, [[other], [event(made_up_name, "DBSnapshotNotFoundFault")]])
     fire(world, monkeypatch)
-    assert world.run("dry-run", "--yes", "--wait", "15") == cli.DONE
+    assert world.run("self-test", "--yes", "--wait", "15") == cli.DONE
 
 
-def test_dry_run_refuses_a_broken_setup(world, dry_name, capsys):
-    Trail(world, None, None, event(dry_name, "DBSnapshotNotFoundFault"))
+def test_self_test_refuses_a_broken_setup(world, made_up_name, capsys):
+    Trail(world, None, None, event(made_up_name, "DBSnapshotNotFoundFault"))
     world.iam.delete_role(RoleName=f"expire-once-delete-{REGION}")
-    assert world.run("dry-run", "--yes", "--wait", "0") == cli.REFUSED
+    assert world.run("self-test", "--yes", "--wait", "0") == cli.REFUSED
     assert "role expire-once-delete-us-east-1 does not exist" in capsys.readouterr().err
     assert world.writes() == []
 
 
-def test_dry_run_does_not_take_an_unreadable_schedule_for_a_fired_one(world, monkeypatch, dry_name, capsys):
-    Trail(world, None, event(dry_name, "DBSnapshotNotFound"))
+def test_self_test_does_not_take_an_unreadable_schedule_for_a_fired_one(world, monkeypatch, made_up_name, capsys):
+    Trail(world, None, event(made_up_name, "DBSnapshotNotFound"))
     world.cloudwatch.set_alarm_state(AlarmName="expire-once-TargetErrorCount", StateValue="OK", StateReason="t")
     monkeypatch.setattr(cli, "get_schedule", lambda *_: None)
-    assert world.run("dry-run", "--yes", "--wait", "0") == cli.FOUND
+    assert world.run("self-test", "--yes", "--wait", "0") == cli.FOUND
     assert "schedule  not seen" in capsys.readouterr().out
 
 
-def test_dry_run_cleans_up_when_the_create_reply_is_lost(world, dry_name):
+def test_self_test_cleans_up_when_the_create_reply_is_lost(world, made_up_name):
     Trail(world, None)
     world.after["CreateSchedule"] = lost_reply()
-    assert world.run("dry-run", "--yes") == cli.REFUSED
+    assert world.run("self-test", "--yes") == cli.REFUSED
     assert world.schedules() == []
 
 
-def test_dry_run_removes_a_schedule_that_never_fired(world, monkeypatch, dry_name, capsys):
+def test_self_test_removes_a_schedule_that_never_fired(world, monkeypatch, made_up_name, capsys):
     Trail(world, None, None)
-    assert world.run("dry-run", "--yes", "--wait", "0") == cli.FOUND
+    assert world.run("self-test", "--yes", "--wait", "0") == cli.FOUND
     assert world.schedules() == []
     assert "which had not fired" in capsys.readouterr().out
 
 
-def test_dry_run_removes_its_schedule_on_ctrl_c(world, monkeypatch, dry_name):
+def test_self_test_removes_its_schedule_on_ctrl_c(world, monkeypatch, made_up_name):
     Trail(world, None, None)
 
     def interrupt(_):
@@ -1526,35 +1682,38 @@ def test_dry_run_removes_its_schedule_on_ctrl_c(world, monkeypatch, dry_name):
 
     monkeypatch.setattr(cli.time, "sleep", interrupt)
     with pytest.raises(KeyboardInterrupt):
-        world.run("dry-run", "--yes")
+        world.run("self-test", "--yes")
     assert world.schedules() == []
 
 
-def test_dry_run_without_yes_only_prints(world, dry_name, capsys):
-    assert world.run("dry-run") == cli.PLAN_ONLY
+def test_self_test_without_yes_only_prints(world, made_up_name, capsys):
+    assert world.run("self-test") == cli.PLAN_ONLY
     assert world.writes() == []
-    assert dry_name in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert made_up_name in out
+    assert "a real delete call that fails, and CloudTrail records the failed delete" in out
+    assert "two alarms go off" in out
 
 
-def test_dry_run_refuses_a_name_that_exists(world, dry_name, capsys):
-    Trail(world, None, None, event(dry_name, "DBSnapshotNotFound"))
-    world.snapshot(dry_name)
-    assert world.run("dry-run", "--yes", "--wait", "0") == cli.REFUSED
-    assert "the dry run would delete it" in capsys.readouterr().err
+def test_self_test_refuses_a_name_that_exists(world, made_up_name, capsys):
+    Trail(world, None, None, event(made_up_name, "DBSnapshotNotFound"))
+    world.snapshot(made_up_name)
+    assert world.run("self-test", "--yes", "--wait", "0") == cli.REFUSED
+    assert "the self-test would delete it" in capsys.readouterr().err
     assert world.writes() == []
 
 
-def test_dry_run_refuses_when_the_alarm_is_already_red(world, capsys):
+def test_self_test_refuses_when_the_alarm_is_already_red(world, capsys):
     world.cloudwatch.set_alarm_state(AlarmName="expire-once-TargetErrorCount", StateValue="ALARM", StateReason="t")
-    assert world.run("dry-run", "--yes") == cli.REFUSED
+    assert world.run("self-test", "--yes") == cli.REFUSED
     assert "already in ALARM" in capsys.readouterr().err
     assert world.writes() == []
 
 
-def test_dry_run_finds_a_missing_permission_before_it_starts(world, dry_name):
+def test_self_test_finds_a_missing_permission_before_it_starts(world, made_up_name):
     trail = Trail(world)
     trail.stub.add_client_error("lookup_events", "AccessDeniedException")
-    assert world.run("dry-run", "--yes") == cli.REFUSED
+    assert world.run("self-test", "--yes") == cli.REFUSED
     assert world.writes() == []
 
 
@@ -1785,7 +1944,7 @@ def test_refuses_an_ebs_snapshot_with_a_tag_in_any_spelling(world, refused):
 
 def test_refuses_a_reserved_ebs_id(world, ebs, refused):
     snap = world.ebs_rename(ebs, "snap-000000000000fffff")
-    refused("names that start with snap-000000000000 are reserved for the dry run", kind=EBS, name=snap)
+    refused("names that start with snap-000000000000 are reserved for the self-test", kind=EBS, name=snap)
 
 
 def test_an_ebs_tag_that_fails_removes_the_schedule(world, ebs):
@@ -1856,7 +2015,7 @@ def test_verify_reports_a_schedule_for_an_ebs_snapshot_that_is_gone(world, ebs, 
     assert f"ebs-snapshot {ebs}: GONE" in capsys.readouterr().out
 
 
-def test_verify_does_not_report_an_ebs_id_in_the_dry_run_range(world, ebs, capsys):
+def test_verify_does_not_report_an_ebs_id_in_the_self_test_range(world, ebs, capsys):
     """The role has no allow for it without the tag, so it is as safe as any other snapshot."""
     world.ebs_rename(ebs, "snap-000000000000fffff")
     assert world.run("verify") == cli.DONE
@@ -1882,6 +2041,7 @@ def test_verify_reads_every_ebs_page(world, capsys):
     stub.add_response("describe_snapshots", {"Snapshots": [row("snap-00000001", {})], "NextToken": "t"}, asked)
     page_two = {"Snapshots": [row("snap-00000002", {"expire-once": EXPIRY})]}
     stub.add_response("describe_snapshots", page_two, asked | {"NextToken": "t"})
+    stub.add_response("describe_volumes", {"Volumes": []}, {"MaxResults": 1000})
     stub.activate()
     world.stubs["ec2"] = client
     assert world.run("verify") == cli.FOUND
@@ -1890,50 +2050,270 @@ def test_verify_reads_every_ebs_page(world, capsys):
 
 
 @pytest.fixture
-def ebs_dry_name(monkeypatch):
+def ebs_made_up_name(monkeypatch):
     monkeypatch.setattr(cli.secrets, "token_hex", lambda size: "ab" * size)
     return "snap-000000000000ababa"
 
 
-def test_ebs_dry_run_ids_are_reserved_and_real():
+def test_ebs_self_test_ids_are_reserved_and_real():
     kind = cli.TYPES[EBS]
-    names = {kind.dry_run_name() for _ in range(40)}
+    names = {kind.self_test_name() for _ in range(40)}
     assert len(names) > 1
     for name in names:
         assert kind.reserved(name) and kind.name_pattern.fullmatch(name) and len(name) == len("snap-") + 17
 
 
 @pytest.mark.parametrize("code", ["InvalidSnapshot.NotFound", "Client.InvalidSnapshot.NotFound"])
-def test_ebs_dry_run_passes_on_not_found(world, monkeypatch, ebs_dry_name, capsys, code):
+def test_ebs_self_test_passes_on_not_found(world, monkeypatch, ebs_made_up_name, capsys, code):
     seen = []
 
     def during():
         (made,) = world.schedules()
         seen.append((made["Target"]["Arn"], made["Target"]["Input"], world.run("verify")))
 
-    Trail(world, None, None, event(ebs_dry_name, code), name="DeleteSnapshot")
+    Trail(world, None, None, event(ebs_made_up_name, code), name="DeleteSnapshot")
     fire(world, monkeypatch, during=during)
-    assert world.run("dry-run", "--type", EBS, "--yes") == cli.DONE
+    assert world.run("self-test", "--type", EBS, "--yes") == cli.DONE
     shown = capsys.readouterr().out
-    assert "passed" in shown
-    assert "does not prove that the role may delete" in shown
-    target = ("arn:aws:scheduler:::aws-sdk:ec2:deleteSnapshot", json.dumps({"SnapshotId": ebs_dry_name}))
+    plan, _, result = shown.partition("passed")
+    assert "does not prove that the role may delete" in plan
+    assert "does not prove that the role may delete" in result
+    target = ("arn:aws:scheduler:::aws-sdk:ec2:deleteSnapshot", json.dumps({"SnapshotId": ebs_made_up_name}))
     assert seen == [(*target, cli.DONE)]
 
 
-def test_ebs_dry_run_fails_when_ec2_refuses_the_role(world, monkeypatch, ebs_dry_name, capsys):
-    Trail(world, None, None, event(ebs_dry_name, "Client.UnauthorizedOperation"), name="DeleteSnapshot")
+def test_ebs_self_test_fails_when_ec2_refuses_the_role(world, monkeypatch, ebs_made_up_name, capsys):
+    Trail(world, None, None, event(ebs_made_up_name, "Client.UnauthorizedOperation"), name="DeleteSnapshot")
     fire(world, monkeypatch)
-    assert world.run("dry-run", "--type", EBS, "--yes") == cli.FOUND
+    assert world.run("self-test", "--type", EBS, "--yes") == cli.FOUND
     assert "FAILED" in capsys.readouterr().out
 
 
-def test_ebs_dry_run_refuses_an_id_that_exists(world, ebs, ebs_dry_name, capsys):
+def test_ebs_self_test_refuses_an_id_that_exists(world, ebs, ebs_made_up_name, capsys):
     Trail(world, name="DeleteSnapshot")
-    world.ebs_rename(ebs, ebs_dry_name)
-    assert world.run("dry-run", "--type", EBS, "--yes", "--wait", "0") == cli.REFUSED
-    assert "the dry run would delete it" in capsys.readouterr().err
+    world.ebs_rename(ebs, ebs_made_up_name)
+    assert world.run("self-test", "--type", EBS, "--yes", "--wait", "0") == cli.REFUSED
+    assert "the self-test would delete it" in capsys.readouterr().err
     assert world.writes() == []
+
+
+MALFORMED = {"ebs-snapshot": "InvalidSnapshotID.Malformed", "ebs-volume": "InvalidParameterValue"}
+
+
+def reject_ids(monkeypatch, kind, rejected):
+    """EC2 calls about half of all made-up 17-digit IDs malformed. moto accepts every one."""
+    real = type(kind)._describe
+
+    def describe(self, client, name):
+        if rejected(name):
+            raise ClientError({"Error": {"Code": MALFORMED[kind.key], "Message": f"Value ({name}) is invalid"}}, "Op")
+        return real(self, client, name)
+
+    monkeypatch.setattr(type(kind), "_describe", describe)
+
+
+@pytest.mark.parametrize("key", list(MALFORMED))
+def test_the_self_test_uses_an_id_ec2_accepts(world, monkeypatch, capsys, key):
+    kind, tries = cli.TYPES[key], iter(["aaaaaa", "bbbbbb", "cccccc", "dddddd"])
+    monkeypatch.setattr(cli.secrets, "token_hex", lambda size: next(tries) if size == 3 else "ab" * size)
+    reject_ids(monkeypatch, kind, lambda name: not name.endswith("ccccc"))
+    assert world.run("self-test", "--type", key) == cli.PLAN_ONLY
+    assert f"on {kind.reserved_prefix}ccccc, which does not exist" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("key", list(MALFORMED))
+def test_the_self_test_gives_up_when_ec2_accepts_no_id(world, monkeypatch, capsys, key):
+    reject_ids(monkeypatch, cli.TYPES[key], lambda name: True)
+    assert world.run("self-test", "--type", key, "--yes") == cli.REFUSED
+    assert "refused: EC2 accepted none of" in capsys.readouterr().err
+    assert world.writes() == []
+
+
+@pytest.mark.parametrize("key", list(MALFORMED))
+def test_an_id_ec2_calls_malformed_does_not_exist(monkeypatch, refused, key):
+    kind = cli.TYPES[key]
+    name = kind.reserved_prefix.split("-")[0] + "-0123456789abcdef0"
+    reject_ids(monkeypatch, kind, lambda asked: True)
+    refused(f"{key} {name} does not exist in {ACCOUNT} {REGION}", kind=key, name=name)
+
+
+@pytest.mark.parametrize("key", list(MALFORMED))
+def test_other_ec2_errors_are_not_taken_for_a_missing_id(world, monkeypatch, capsys, key):
+    monkeypatch.setitem(MALFORMED, key, "RequestLimitExceeded")
+    name = cli.TYPES[key].reserved_prefix.split("-")[0] + "-0123456789abcdef0"
+    reject_ids(monkeypatch, cli.TYPES[key], lambda asked: True)
+    assert world.expire("--yes", kind=key, name=name) == cli.REFUSED
+    assert "RequestLimitExceeded" in capsys.readouterr().err
+
+
+# ----------------------------------------------------------------- EBS volumes
+
+VOLUME = "ebs-volume"
+
+
+@pytest.fixture
+def disk(world):
+    volume = world.ebs_volume()
+    world.ec2.create_snapshot(VolumeId=volume)
+    return volume
+
+
+def test_volume_schedules_and_reads_back(world, disk, capsys):
+    assert world.expire("--yes", kind=VOLUME, name=disk) == cli.DONE
+    assert world.volume_tags(disk) == {"expire-once": EXPIRY}
+    (made,) = world.schedules()
+    assert made["ScheduleExpression"] == "at(2026-04-01T18:00:00)"
+    assert made["ActionAfterCompletion"] == "DELETE"
+    assert made["Target"] == {
+        "Arn": "arn:aws:scheduler:::aws-sdk:ec2:deleteVolume",
+        "RoleArn": f"arn:aws:iam::{ACCOUNT}:role/expire-once-delete-{REGION}",
+        "Input": json.dumps({"VolumeId": disk}),
+        "RetryPolicy": {"MaximumRetryAttempts": 3, "MaximumEventAgeInSeconds": 3600},
+    }
+    record = cli.EXPIRY_RECORD.fullmatch(made["Description"])
+    assert (record[1], record[3]) == (VOLUME, "-")
+    assert world.writes() == ["CreateSchedule", "CreateTags"]
+    shown = capsys.readouterr().out
+    assert f"arn:aws:ec2:{REGION}:{ACCOUNT}:volume/{disk}" in shown and "8 GiB" in shown
+    assert "warning" not in shown
+    assert f"undo      expire-once cancel {disk} --type ebs-volume --group expire-once" in shown
+    assert world.run("verify") == cli.DONE
+    assert world.run("list") == cli.DONE
+    assert f"ebs-volume {disk}" in capsys.readouterr().out
+
+
+def test_volume_without_yes_only_prints(world, disk):
+    assert world.expire(kind=VOLUME, name=disk) == cli.PLAN_ONLY
+    assert world.writes() == [] and world.volume_tags(disk) == {} and world.schedules() == []
+
+
+def test_the_volume_records_the_snapshot_it_came_from(world):
+    volume = world.ec2.create_volume(AvailabilityZone=f"{REGION}a", SnapshotId=world.ebs_snapshot())["VolumeId"]
+    source = world.ec2.describe_volumes(VolumeIds=[volume])["Volumes"][0]["SnapshotId"]
+    assert world.expire("--yes", kind=VOLUME, name=volume) == cli.DONE
+    assert cli.EXPIRY_RECORD.fullmatch(world.schedules()[0]["Description"])[3] == source
+
+
+@pytest.mark.parametrize("name", ["vol-0123456", "vol-0123456789abcdef01", "VOL-0123456789abcdef0", "snap-0123abcd"])
+def test_refuses_a_volume_id_it_cannot_use(refused, name):
+    refused("is not a name for ebs-volume: vol- and 8 or 17 hex digits", kind=VOLUME, name=name)
+
+
+def test_refuses_a_volume_arn(refused):
+    refused("a name with a colon is an ARN: give the volume ID", kind=VOLUME, name=f"arn:aws:ec2:{REGION}:1:volume/x")
+
+
+def test_refuses_a_volume_in_use(world, disk, refused):
+    world.attach(disk)
+    refused("its status is in-use, not available", kind=VOLUME, name=disk)
+
+
+def test_refuses_a_volume_a_service_manages(world, disk, refused):
+    world.volume_fields = {"Operator": {"Managed": True, "Principal": "eks.amazonaws.com"}}
+    refused("it is managed by eks.amazonaws.com, not manual", kind=VOLUME, name=disk)
+
+
+@pytest.mark.parametrize("where", ["us-west-2:" + "1" * 12, f"{REGION}:444455556666", ""])
+def test_refuses_a_volume_from_elsewhere(world, disk, refused, where):
+    world.volume_fields = {"VolumeArn": f"arn:aws:ec2:{where}:volume/{disk}" if where else ""}
+    refused(f"is not in {ACCOUNT} {REGION}", kind=VOLUME, name=disk)
+
+
+def test_refuses_a_volume_with_a_tag_in_any_spelling(world, refused):
+    refused("already has the tag Expire-Once=", kind=VOLUME, name=world.ebs_volume({"Expire-Once": EXPIRY}))
+
+
+def test_warns_that_no_snapshot_of_the_volume_exists(world, capsys):
+    assert world.expire(kind=VOLUME, name=world.ebs_volume()) == cli.PLAN_ONLY
+    assert "warning   no completed snapshot of it exists here: the delete loses its data" in capsys.readouterr().out
+
+
+def test_a_snapshot_that_is_not_completed_is_no_backup(world, disk, capsys):
+    for snap in get_backend("ec2")[ACCOUNT][REGION].snapshots.values():
+        snap.status = "pending"
+    assert world.expire(kind=VOLUME, name=disk) == cli.PLAN_ONLY
+    assert "no completed snapshot of it exists here" in capsys.readouterr().out
+
+
+def test_warns_about_a_volume_a_kubernetes_claim_made(world, capsys):
+    """A cluster with its nodes off leaves every claim's volume available, and still wanted."""
+    volume = world.ebs_volume(
+        {"kubernetes.io/created-for/pvc/namespace": "minio", "kubernetes.io/created-for/pvc/name": "data-0"}
+    )
+    assert world.expire(kind=VOLUME, name=volume) == cli.PLAN_ONLY
+    shown = capsys.readouterr().out
+    assert "warning   the Kubernetes claim minio/data-0 made it" in shown and "also reads available" in shown
+
+
+def test_volume_cancel_removes_both(world, disk):
+    world.expire("--yes", kind=VOLUME, name=disk)
+    world.calls.clear()
+    assert world.run("cancel", disk, "--type", VOLUME, "--yes") == cli.DONE
+    assert world.volume_tags(disk) == {} and world.schedules() == []
+    assert world.writes() == ["DeleteSchedule", "DeleteTags"]
+    assert world.run("cancel", disk, "--type", VOLUME, "--yes") == cli.NOTHING
+
+
+def test_volume_cancel_when_it_is_gone(world, disk):
+    world.expire("--yes", kind=VOLUME, name=disk)
+    world.ec2.delete_volume(VolumeId=disk)
+    assert world.run("cancel", disk, "--type", VOLUME, "--yes") == cli.DONE
+    assert world.schedules() == []
+
+
+def test_a_volume_tag_that_fails_removes_the_schedule(world, disk):
+    world.before["CreateTags"] = aws_error("UnauthorizedOperation", "CreateTags")
+    assert world.expire("--yes", kind=VOLUME, name=disk) == cli.REFUSED
+    assert world.schedules() == [] and world.volume_tags(disk) == {}
+
+
+def test_verify_reports_a_volume_that_came_back_into_use(world, disk, capsys):
+    """EC2 refuses to delete it while it is attached. If it is detached at that moment, it is deleted."""
+    world.expire("--yes", kind=VOLUME, name=disk)
+    world.attach(disk)
+    capsys.readouterr()
+    assert world.run("verify") == cli.FOUND
+    shown = capsys.readouterr().out
+    assert f"ebs-volume {disk}: IN USE" in shown
+    assert f"expire-once cancel {disk} --type ebs-volume" in shown
+
+
+def test_verify_reports_an_overdue_volume(world, disk, capsys):
+    world.expire("--yes", kind=VOLUME, name=disk)
+    world.scheduler.delete_schedule(Name=world.schedules()[0]["Name"], GroupName="expire-once")
+    capsys.readouterr()
+    assert world.run("verify", now=NOW + timedelta(days=60)) == cli.FOUND
+    assert f"ebs-volume {disk}: OVERDUE" in capsys.readouterr().out
+
+
+def test_verify_reads_every_volume_page(world, capsys):
+    client = boto3.client("ec2", REGION)
+    stub = Stubber(client)
+
+    def row(volume, tags):
+        rows = [{"Key": key, "Value": value} for key, value in tags.items()]
+        arn = f"arn:aws:ec2:{REGION}:{ACCOUNT}:volume/{volume}"
+        return {"VolumeId": volume, "VolumeArn": arn, "State": "available", "CreateTime": NOW, "Size": 8, "Tags": rows}
+
+    stub.add_response("describe_snapshots", {"Snapshots": []}, {"OwnerIds": ["self"], "MaxResults": 1000})
+    page_one = {"Volumes": [row("vol-00000001", {})], "NextToken": "t"}
+    stub.add_response("describe_volumes", page_one, {"MaxResults": 1000})
+    page_two = {"Volumes": [row("vol-00000002", {"expire-once": EXPIRY})]}
+    stub.add_response("describe_volumes", page_two, {"MaxResults": 1000, "NextToken": "t"})
+    stub.activate()
+    world.stubs["ec2"] = client
+    assert world.run("verify") == cli.FOUND
+    assert "ebs-volume vol-00000002: NO SCHEDULE" in capsys.readouterr().out
+    stub.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize("code", ["InvalidVolume.NotFound", "Client.InvalidVolume.NotFound"])
+def test_volume_self_test_passes_on_not_found(world, monkeypatch, capsys, code):
+    monkeypatch.setattr(cli.secrets, "token_hex", lambda size: "ab" * size)
+    Trail(world, None, None, event("vol-000000000000ababa", code), name="DeleteVolume")
+    fire(world, monkeypatch)
+    assert world.run("self-test", "--type", VOLUME, "--yes") == cli.DONE
+    assert "does not prove that the role may delete" in capsys.readouterr().out
 
 
 # ------------------------------------------------------------- the next type
@@ -1946,14 +2326,14 @@ def test_the_next_type_is_one_table_entry(world, monkeypatch):
         target="rds:deleteDBClusterSnapshot",
         input_key="DbClusterSnapshotIdentifier",
         iam_action="rds:DeleteDBClusterSnapshot",
-        dry_run_error="DBClusterSnapshotNotFound",
+        self_test_error="DBClusterSnapshotNotFound",
     )
     monkeypatch.setitem(cli.TYPES, entry.key, entry)
     world.rds.create_db_cluster(
         DBClusterIdentifier="app", Engine="aurora-postgresql", MasterUsername="owner", MasterUserPassword="not-a-secret"
     )
     world.rds.create_db_cluster_snapshot(DBClusterIdentifier="app", DBClusterSnapshotIdentifier="app-final")
-    assert world.run("rds-cluster-snapshot", "app-final", "--on", WHEN, "--yes") == cli.DONE
+    assert world.run("rds-cluster-snapshot", "app-final", WHEN, "--yes") == cli.DONE
     target = world.schedules()[0]["Target"]
     assert target["Arn"] == "arn:aws:scheduler:::aws-sdk:rds:deleteDBClusterSnapshot"
     assert json.loads(target["Input"]) == {"DbClusterSnapshotIdentifier": "app-final"}
@@ -1968,12 +2348,12 @@ def test_the_next_type_is_one_table_entry(world, monkeypatch):
 def test_cli_and_module_agree():
     module = (ROOT / "terraform" / "main.tf").read_text()
     assert f'"{cli.TAG_KEY}"' in module
-    assert f'"{cli.DRY_RUN_PREFIX}"' in module
-    assert cli.EBS_DRY_RUN_PREFIX not in module
+    assert f'"{cli.SELF_TEST_PREFIX}"' in module
+    assert cli.EBS_SELF_TEST_PREFIX not in module and cli.VOLUME_SELF_TEST_PREFIX not in module
     # A type is allowed without the tag in both places or in neither.
     for kind in cli.TYPES.values():
         entry = re.search(rf"^    {kind.key} = {{$(.*?)^    }}$", module, re.M | re.S)[1]
-        assert ("dryrun = " in entry) == kind.untagged_allow
+        assert ("selftest = " in entry) == kind.untagged_allow
     assert 'name        = "${var.name}-delete-${local.region}"' in module
     for kind in cli.TYPES.values():
         assert re.search(rf"^    {kind.key} = {{$", module, re.M)
