@@ -31,7 +31,6 @@ cat > build/live/env.sh <<'EOF'
 export AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1
 export ACCOUNT=111122223333                    # the test account
 export EMAIL=you@example.com
-export HERE="$ACCOUNT/$AWS_REGION"
 in_minutes() { uv run --no-project python -c "from datetime import *; print((datetime.now(timezone.utc) + timedelta(minutes=$1)).strftime('%Y-%m-%dT%H:%M'))"; }
 [ "$(aws sts get-caller-identity --query Account --output text)" = "$ACCOUNT" ] || echo "STOP: these credentials are not for $ACCOUNT" >&2
 EOF
@@ -45,7 +44,7 @@ Replace the account ID and the address in `build/live/env.sh`. Then:
 in_minutes 20                                  # prints a UTC time 20 minutes from now
 ```
 
-`--account "$HERE"` with `HERE` unset is `--account ""`, which the tool refuses. A shell that did not source the file stops at its first `"$TOOL"` command; its `aws` commands do not, so source the file first.
+A shell that did not source the file stops at its first `"$TOOL"` command; its `aws` commands do not, so source the file first.
 
 ## 1. Apply the module
 
@@ -62,22 +61,22 @@ terraform -chdir=build/live init
 terraform -chdir=build/live apply
 printf 'export ROLE=%q\n' "$(terraform -chdir=build/live output -raw role)" >> build/live/env.sh
 . build/live/env.sh
-"$TOOL" verify --account "$HERE"
+"$TOOL" verify
 ```
 
 **Expect** `checked   0`, exit 0, and a `WARNING` that each alarm `notifies nobody`, because the email is not confirmed yet. Confirm the email from AWS, then run `verify` again: **expect** exit 0 and no warning. If the warning stays after you confirm, or never appeared, note it: the check reads `ListSubscriptionsByTopic`.
 
 Make a role with only the operator policy. In a second shell with that role's credentials, run `. build/live/env.sh`, which must not print `STOP`, and run every `"$TOOL"` command below there. This tests the operator policy too. Run the `aws` commands in steps 3, 7 and E1 to E7 in the first shell. If you skip the second shell, say so in the result.
 
-## 2. Dry run
+## 2. Self-test
 
 ```bash
-"$TOOL" dry-run --account "$HERE" --yes
+"$TOOL" self-test --yes
 ```
 
 **Expect** `passed`, exit 0, in under 20 minutes: the call reads `DBSnapshotNotFound...`, the schedule deleted itself, and the alarm went to `ALARM`. Note the exact error text. `InvocationDroppedCount` goes off too, so there are two emails. CloudTrail is the slow part; if only `call` is missing, look again in ten minutes with the command in step 4.
 
-`dry-run` reads the alarm's state, not its delivery. **Expect** the alarm email in the inbox you confirmed; it is the only proof that a failed delete reaches someone.
+`self-test` reads the alarm's state, not its delivery. **Expect** the alarm email in the inbox you confirmed; it is the only proof that a failed delete reaches someone.
 
 ## 3. Two snapshots, then no database
 
@@ -105,7 +104,7 @@ aws scheduler create-schedule --group-name expire-once --name live-untagged \
   --schedule-expression "at($(in_minutes 3):00)" --schedule-expression-timezone UTC \
   --flexible-time-window Mode=OFF --action-after-completion DELETE \
   --target "{\"Arn\":\"arn:aws:scheduler:::aws-sdk:rds:deleteDBSnapshot\",\"RoleArn\":\"$ROLE\",\"Input\":\"{\\\"DbSnapshotIdentifier\\\":\\\"expire-once-live-untagged\\\"}\",\"RetryPolicy\":{\"MaximumRetryAttempts\":0}}"
-"$TOOL" verify --account "$HERE"
+"$TOOL" verify
 ```
 
 **Expect** `verify` to exit 3 with `UNKNOWN`. After ten minutes:
@@ -126,10 +125,10 @@ aws cloudtrail lookup-events --max-results 5 --output text --query 'Events[].Clo
 Wait for the alarm to go back to `OK`, so that a new alarm is from this step.
 
 ```bash
-"$TOOL" rds-snapshot expire-once-live-tagged --on "$(in_minutes 20)" --account "$HERE"
-"$TOOL" rds-snapshot expire-once-live-tagged --on "$(in_minutes 20)" --account "$HERE" --yes
-"$TOOL" list --account "$HERE"
-"$TOOL" verify --account "$HERE"
+"$TOOL" rds-snapshot expire-once-live-tagged "$(in_minutes 20)"
+"$TOOL" rds-snapshot expire-once-live-tagged "$(in_minutes 20)" --yes
+"$TOOL" list
+"$TOOL" verify
 ```
 
 **Expect** the first command to change nothing and exit 5, the second to read the tag and the schedule back and exit 0, `list` to show one, and `verify` to exit 0.
@@ -140,7 +139,7 @@ Wait until ten minutes after the delete time. The `scheduled` line gives the del
 aws rds describe-db-snapshots --db-snapshot-identifier expire-once-live-tagged
 aws scheduler list-schedules --group-name expire-once --query 'Schedules[].Name'
 aws cloudwatch describe-alarms --alarm-name-prefix expire-once- --query 'MetricAlarms[].[AlarmName,StateValue]' --output text
-"$TOOL" verify --account "$HERE"
+"$TOOL" verify
 ```
 
 **Expect** `DBSnapshotNotFound`, `[]`, no alarm in `ALARM` and no alarm email, and `verify` to exit 0. Only `DBSnapshotNotFound` proves the delete; a `verify` that exits 3 with `OVERDUE` means the snapshot is still there. The CloudTrail command in step 4 then shows `DeleteDBSnapshot` by the role `expire-once-delete-us-east-1` with no `errorCode`.
@@ -148,15 +147,15 @@ aws cloudwatch describe-alarms --alarm-name-prefix expire-once- --query 'MetricA
 ## 6. Cancel, and an overdue resource
 
 ```bash
-"$TOOL" rds-snapshot expire-once-live-untagged --on "$(in_minutes 1440)" --account "$HERE" --yes
-"$TOOL" cancel expire-once-live-untagged --account "$HERE" --yes
-"$TOOL" verify --account "$HERE"                                                       # exit 0
+"$TOOL" rds-snapshot expire-once-live-untagged "$(in_minutes 1440)" --yes
+"$TOOL" cancel expire-once-live-untagged --yes
+"$TOOL" verify                                                       # exit 0
 
 aws rds add-tags-to-resource --tags Key=expire-once,Value=expire-once@2020-01-01T00:00:00Z \
   --resource-name "arn:aws:rds:$AWS_REGION:$ACCOUNT:snapshot:expire-once-live-untagged"
-"$TOOL" verify --account "$HERE"                                                       # exit 3, OVERDUE
-"$TOOL" cancel expire-once-live-untagged --account "$HERE" --yes
-"$TOOL" verify --account "$HERE"                                                       # exit 0
+"$TOOL" verify                                                       # exit 3, OVERDUE
+"$TOOL" cancel expire-once-live-untagged --yes
+"$TOOL" verify                                                       # exit 0
 ```
 
 ## E1. A volume and three EBS snapshots
@@ -182,10 +181,10 @@ aws ec2 wait snapshot-completed --snapshot-ids "$SNAP_TAGGED" "$SNAP_UNTAGGED" "
 
 Source `build/live/env.sh` again in the operator shell. Keep the volume until step 7: the optional part of E7 backs it up.
 
-## E2. EBS dry run
+## E2. EBS self-test
 
 ```bash
-"$TOOL" dry-run --type ebs-snapshot --account "$HERE" --yes
+"$TOOL" self-test --type ebs-snapshot --yes
 ```
 
 **Expect** `passed`, exit 0: the call reads `InvalidSnapshot.NotFound` or `Client.InvalidSnapshot.NotFound`. Note which, and the ID on the `calls` line, which starts with `snap-000000000000`. The `limit` line says what a pass does not prove; E3 and E4 prove it.
@@ -205,7 +204,7 @@ hand_schedule() {  # a schedule name and a snapshot ID: a delete the CLI would r
 EOF
 . build/live/env.sh
 hand_schedule live-ebs-untagged "$SNAP_UNTAGGED"
-"$TOOL" verify --account "$HERE"
+"$TOOL" verify
 ```
 
 **Expect** `verify` to exit 3 with one `UNKNOWN`. After 15 minutes:
@@ -224,10 +223,10 @@ aws cloudtrail lookup-events --max-results 20 --output text \
 Wait for the alarm to go back to `OK`.
 
 ```bash
-"$TOOL" ebs-snapshot "$SNAP_TAGGED" --on "$(in_minutes 20)" --account "$HERE"
-"$TOOL" ebs-snapshot "$SNAP_TAGGED" --on "$(in_minutes 20)" --account "$HERE" --yes
-"$TOOL" list --account "$HERE"
-"$TOOL" verify --account "$HERE"
+"$TOOL" ebs-snapshot "$SNAP_TAGGED" "$(in_minutes 20)"
+"$TOOL" ebs-snapshot "$SNAP_TAGGED" "$(in_minutes 20)" --yes
+"$TOOL" list
+"$TOOL" verify
 ```
 
 **Expect** exit 5, then exit 0 with the tag and schedule read back, `list` to show it, and `verify` to exit 0. Ten minutes after the delete time:
@@ -236,7 +235,7 @@ Wait for the alarm to go back to `OK`.
 aws ec2 describe-snapshots --snapshot-ids "$SNAP_TAGGED"
 aws scheduler list-schedules --group-name expire-once --query 'Schedules[].Name'
 aws cloudwatch describe-alarms --alarm-name-prefix expire-once- --query 'MetricAlarms[].[AlarmName,StateValue]' --output text
-"$TOOL" verify --account "$HERE"
+"$TOOL" verify
 ```
 
 **Expect** `InvalidSnapshot.NotFound`, `[]`, no alarm in `ALARM`, and `verify` to exit 0. The CloudTrail command in E3, with `$SNAP_TAGGED`, then shows `DeleteSnapshot` by the role `expire-once-delete-us-east-1` with no `errorCode`. If E1 found a Recycle Bin rule, `aws ec2 list-snapshots-in-recycle-bin --snapshot-ids "$SNAP_TAGGED"` shows the snapshot there.
@@ -244,14 +243,14 @@ aws cloudwatch describe-alarms --alarm-name-prefix expire-once- --query 'MetricA
 ## E5. EBS cancel, and an overdue snapshot
 
 ```bash
-"$TOOL" ebs-snapshot "$SNAP_UNTAGGED" --on "$(in_minutes 1440)" --account "$HERE" --yes
-"$TOOL" cancel "$SNAP_UNTAGGED" --type ebs-snapshot --account "$HERE" --yes
-"$TOOL" verify --account "$HERE"                                                       # exit 0
+"$TOOL" ebs-snapshot "$SNAP_UNTAGGED" "$(in_minutes 1440)" --yes
+"$TOOL" cancel "$SNAP_UNTAGGED" --type ebs-snapshot --yes
+"$TOOL" verify                                                       # exit 0
 
 aws ec2 create-tags --resources "$SNAP_UNTAGGED" --tags Key=expire-once,Value=expire-once@2020-01-01T00:00:00Z
-"$TOOL" verify --account "$HERE"                                                       # exit 3, OVERDUE
-"$TOOL" cancel "$SNAP_UNTAGGED" --type ebs-snapshot --account "$HERE" --yes
-"$TOOL" verify --account "$HERE"                                                       # exit 0
+"$TOOL" verify                                                       # exit 3, OVERDUE
+"$TOOL" cancel "$SNAP_UNTAGGED" --type ebs-snapshot --yes
+"$TOOL" verify                                                       # exit 0
 ```
 
 ## E6. A snapshot that backs an image
@@ -262,10 +261,10 @@ printf 'export IMAGE=%q\n' "$(aws ec2 register-image --name expire-once-live --a
   --block-device-mappings "DeviceName=/dev/xvda,Ebs={SnapshotId=$SNAP_IMAGE}" \
   --query ImageId --output text)" >> build/live/env.sh
 . build/live/env.sh
-"$TOOL" ebs-snapshot "$SNAP_IMAGE" --on "$(in_minutes 60)" --account "$HERE"       # exit 2: it backs $IMAGE
+"$TOOL" ebs-snapshot "$SNAP_IMAGE" "$(in_minutes 60)"       # exit 2: it backs $IMAGE
 aws ec2 delete-snapshot --snapshot-id "$SNAP_IMAGE"
 aws ec2 disable-image --image-id "$IMAGE"
-"$TOOL" ebs-snapshot "$SNAP_IMAGE" --on "$(in_minutes 60)" --account "$HERE"       # exit 2 again
+"$TOOL" ebs-snapshot "$SNAP_IMAGE" "$(in_minutes 60)"       # exit 2 again
 ```
 
 **Expect** the `delete-snapshot` to fail. Its error code was `InvalidSnapshot.InUse` in December 2026; the role's call would fail the same way. The second `ebs-snapshot` must still refuse: a disabled image still holds its snapshot.
@@ -285,13 +284,22 @@ aws ec2 describe-snapshots --owner-ids self --filters "Name=volume-id,Values=$VO
 **Expect** a new snapshot with the tag `aws:backup:source-resource`. If its tags are different, note them: the module and the CLI need the key it has. Then, with that ID as `BACKUP_SNAP`:
 
 ```bash
-"$TOOL" ebs-snapshot "$BACKUP_SNAP" --on "$(in_minutes 60)" --account "$HERE"      # exit 2: made by AWS Backup
+"$TOOL" ebs-snapshot "$BACKUP_SNAP" "$(in_minutes 60)"      # exit 2: made by AWS Backup
 aws ec2 create-tags --resources "$BACKUP_SNAP" --tags Key=expire-once,Value=expire-once@2020-01-01T00:00:00Z
 ```
 
 Run `hand_schedule live-ebs-backup "$BACKUP_SNAP"`, and read CloudTrail as in E3 after 15 minutes. **Expect** the snapshot to stay and `Client.UnauthorizedOperation`: the deny held. Any other error is EC2 or AWS Backup refusing on its own, which does not test the deny. If the snapshot is gone, the deny did not hold: report it. Delete the recovery point with `aws backup delete-recovery-point` afterwards.
 
 A snapshot from a Data Lifecycle Manager policy is the same test with the tag `aws:dlm:lifecycle-policy-id`.
+
+## V. An EBS volume
+
+Run these last of the EBS steps: step 3 deletes the volume from E1.
+
+1. `"$TOOL" self-test --type ebs-volume --yes`. **Expect** `passed`, and a call that reads `InvalidVolume.NotFound` or `Client.InvalidVolume.NotFound`. If it reads `UnauthorizedOperation`, EC2 checks the role first for volumes: set `untagged_allow` and `selftest` for the type, and correct the README.
+2. Make a second 1 GiB volume with no tag. Schedule `deleteVolume` for it by hand, as `hand_schedule` does in E3. **Expect** `Client.UnauthorizedOperation`, and the volume still `available`. **If it is gone, EC2 did not enforce the tag.** Stop, and do not use the type.
+3. `"$TOOL" ebs-volume "$VOLUME" "$(in_minutes 20)" --yes`. **Expect** no volume at that time, no alarm, and `verify` to exit 0.
+4. Attach the second volume to an instance, and run the plan for it. **Expect** exit 2, `its status is in-use, not available`.
 
 ## 7. Clean up
 

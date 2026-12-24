@@ -12,12 +12,12 @@ locals {
   # The CLI uses the same values. tests/test_expire_once.py fails if they differ.
   # The tag is "<group>@<UTC time>", so this group's role deletes only what this group was
   # asked to delete. A group name cannot contain "@", so no other group's tag matches.
-  tag_key       = "expire-once"
-  tag_pattern   = "${var.name}@????-??-??T??:??:??Z"
-  dryrun_prefix = "expire-once-dry-run-"
+  tag_key         = "expire-once"
+  tag_pattern     = "${var.name}@????-??-??T??:??:??Z"
+  selftest_prefix = "expire-once-self-test-"
 
   # One entry per resource type. The CLI has the matching entry in TYPES.
-  # dryrun: the names the role may delete with no tag, for the dry run. Leave it out when the
+  # selftest: the names the role may delete with no tag, for the self-test. Leave it out when the
   # service looks up the name before it checks the role. never: what the role must not delete,
   # whatever its tags.
   types = {
@@ -26,7 +26,7 @@ locals {
       action = "ec2:DeleteSnapshot"
       arn    = "arn:${local.partition}:ec2:${local.region}::snapshot/"
 
-      # No dryrun: EC2 answers "not found" for an ID that does not exist, allowed or not.
+      # No selftest: EC2 answers "not found" for an ID that does not exist, allowed or not.
 
       # Data Lifecycle Manager and AWS Backup tag the snapshots they make, and delete them
       # on their own schedule.
@@ -35,12 +35,20 @@ locals {
         Backup = { name = "*", tag = "aws:backup:source-resource" }
       }
     }
+    ebs-volume = {
+      sid    = "EbsVolume"
+      action = "ec2:DeleteVolume"
+      arn    = "arn:${local.partition}:ec2:${local.region}:${local.account}:volume/"
+
+      # No selftest, for the same reason. EC2 itself refuses to delete an attached volume.
+      never = {}
+    }
     rds-snapshot = {
       sid    = "RdsSnapshot"
       action = "rds:DeleteDBSnapshot"
       arn    = "arn:${local.partition}:rds:${local.region}:${local.account}:snapshot:"
 
-      dryrun = "${local.dryrun_prefix}*"
+      selftest = "${local.selftest_prefix}*"
 
       # RDS names automated snapshots "rds:..." and AWS Backup names its own
       # "awsbackup:...". A manual snapshot's name cannot contain a colon.
@@ -62,13 +70,13 @@ locals {
           StringLike = { "aws:ResourceTag/${local.tag_key}" = local.tag_pattern }
         }
       }],
-      # A resource that does not exist has no tag, so the dry run needs a name of its own.
+      # A resource that does not exist has no tag, so the self-test needs a name of its own.
       [for type in values(local.types) : {
-        Sid      = "DryRun${type.sid}"
+        Sid      = "SelfTest${type.sid}"
         Effect   = "Allow"
         Action   = type.action
-        Resource = "${type.arn}${type.dryrun}"
-      } if can(type.dryrun)],
+        Resource = "${type.arn}${type.selftest}"
+      } if can(type.selftest)],
       # A rule with a tag denies only a resource that has that tag.
       flatten([for type in values(local.types) : [for label, rule in type.never : merge(
         {
@@ -212,16 +220,19 @@ locals {
     Statement = concat([
       {
         # EC2's Describe calls take no resource.
-        Sid      = "ReadEbsSnapshots"
+        Sid      = "ReadEbs"
         Effect   = "Allow"
-        Action   = ["ec2:DescribeSnapshots", "ec2:DescribeSnapshotAttribute", "ec2:DescribeImages"]
+        Action   = ["ec2:DescribeSnapshots", "ec2:DescribeSnapshotAttribute", "ec2:DescribeImages", "ec2:DescribeVolumes"]
         Resource = "*"
       },
       {
-        Sid       = "TagEbsSnapshots"
-        Effect    = "Allow"
-        Action    = ["ec2:CreateTags", "ec2:DeleteTags"]
-        Resource  = "arn:${local.partition}:ec2:${local.region}::snapshot/*"
+        Sid    = "TagEbs"
+        Effect = "Allow"
+        Action = ["ec2:CreateTags", "ec2:DeleteTags"]
+        Resource = [
+          "arn:${local.partition}:ec2:${local.region}::snapshot/*",
+          "arn:${local.partition}:ec2:${local.region}:${local.account}:volume/*",
+        ]
         Condition = local.only_the_tag_key
       },
       {

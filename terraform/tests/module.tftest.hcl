@@ -63,11 +63,24 @@ run "real_deletes_need_the_tag" {
   }
 
   assert {
+    condition = [for s in jsondecode(output.delete_policy_json).Statement : s if s.Sid == "DeleteTaggedEbsVolume"] == [{
+      Sid      = "DeleteTaggedEbsVolume"
+      Effect   = "Allow"
+      Action   = "ec2:DeleteVolume"
+      Resource = "arn:aws:ec2:us-east-1:111122223333:volume/*"
+      Condition = {
+        StringLike = { "aws:ResourceTag/expire-once" = "expire-once@????-??-??T??:??:??Z" }
+      }
+    }]
+    error_message = "The role must delete only EBS volumes whose expire-once tag is this group's and a time."
+  }
+
+  assert {
     condition = [for s in jsondecode(output.delete_policy_json).Statement : s.Sid] == [
-      "DeleteTaggedEbsSnapshot", "DeleteTaggedRdsSnapshot", "DryRunRdsSnapshot",
+      "DeleteTaggedEbsSnapshot", "DeleteTaggedEbsVolume", "DeleteTaggedRdsSnapshot", "SelfTestRdsSnapshot",
       "NeverBackupEbsSnapshot", "NeverDlmEbsSnapshot", "NeverSystemRdsSnapshot",
     ]
-    error_message = "The delete policy must have these six statements and no other."
+    error_message = "The delete policy must have these seven statements and no other."
   }
 }
 
@@ -79,20 +92,20 @@ run "each_group_needs_its_own_tag" {
   }
 
   assert {
-    condition     = [for s in jsondecode(output.delete_policy_json).Statement : s.Condition.StringLike["aws:ResourceTag/expire-once"] if can(s.Condition.StringLike)] == ["dbteam@????-??-??T??:??:??Z", "dbteam@????-??-??T??:??:??Z"]
+    condition     = [for s in jsondecode(output.delete_policy_json).Statement : s.Condition.StringLike["aws:ResourceTag/expire-once"] if can(s.Condition.StringLike)] == ["dbteam@????-??-??T??:??:??Z", "dbteam@????-??-??T??:??:??Z", "dbteam@????-??-??T??:??:??Z"]
     error_message = "A group's role must not accept another group's tag."
   }
 }
 
-run "the_only_untagged_allow_is_the_dry_run_name" {
+run "the_only_untagged_allow_is_the_self_test_name" {
   command = plan
 
   assert {
     condition = [
       for s in jsondecode(output.delete_policy_json).Statement : s.Resource
       if s.Effect == "Allow" && !can(s.Condition)
-    ] == ["arn:aws:rds:us-east-1:111122223333:snapshot:expire-once-dry-run-*"]
-    error_message = "Only the RDS dry-run names may be allowed without the tag."
+    ] == ["arn:aws:rds:us-east-1:111122223333:snapshot:expire-once-self-test-*"]
+    error_message = "Only the RDS self-test names may be allowed without the tag."
   }
 }
 
@@ -143,7 +156,7 @@ run "the_role_has_one_action" {
   command = plan
 
   assert {
-    condition     = toset([for s in jsondecode(output.delete_policy_json).Statement : s.Action]) == toset(["ec2:DeleteSnapshot", "rds:DeleteDBSnapshot"])
+    condition     = toset([for s in jsondecode(output.delete_policy_json).Statement : s.Action]) == toset(["ec2:DeleteSnapshot", "ec2:DeleteVolume", "rds:DeleteDBSnapshot"])
     error_message = "The role must be able to do nothing but the deletes."
   }
 
@@ -352,16 +365,16 @@ run "the_operator_cannot_do_more_than_the_cli_does" {
   assert {
     condition = jsondecode(output.operator_policy_json).Statement == [
       {
-        Sid      = "ReadEbsSnapshots"
+        Sid      = "ReadEbs"
         Effect   = "Allow"
-        Action   = ["ec2:DescribeSnapshots", "ec2:DescribeSnapshotAttribute", "ec2:DescribeImages"]
+        Action   = ["ec2:DescribeSnapshots", "ec2:DescribeSnapshotAttribute", "ec2:DescribeImages", "ec2:DescribeVolumes"]
         Resource = "*"
       },
       {
-        Sid      = "TagEbsSnapshots"
+        Sid      = "TagEbs"
         Effect   = "Allow"
         Action   = ["ec2:CreateTags", "ec2:DeleteTags"]
-        Resource = "arn:aws:ec2:us-east-1::snapshot/*"
+        Resource = ["arn:aws:ec2:us-east-1::snapshot/*", "arn:aws:ec2:us-east-1:111122223333:volume/*"]
         Condition = {
           "ForAllValues:StringEqualsIgnoreCase" = { "aws:TagKeys" = ["expire-once"] }
           Null                                  = { "aws:TagKeys" = "false" }

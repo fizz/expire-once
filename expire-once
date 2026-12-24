@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["boto3==1.44.10", "tzdata==2026.6"]
+# dependencies = ["boto3==1.44.10", "dont-break-the-chain==1.0.0", "tzdata==2026.6"]
 # ///
 """One-time, self-deleting expiry for AWS resources that have no expiry of their own.
 
@@ -9,7 +9,7 @@ Exit codes:
   0  done, clean, or passed
   1  never from expire-once itself: uv or Python failed before it ran
   2  refused or failed: read the output for what, if anything, was changed
-  3  verify found a problem, or the dry run failed
+  3  verify found a problem, or the self-test failed
   4  cancel found nothing to cancel
   5  printed the plan only, without --yes: nothing was changed
 """
@@ -36,6 +36,7 @@ from typing import ClassVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import boto3
+import dont_break_the_chain as chain
 from botocore import xform_name
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -44,9 +45,10 @@ DONE, REFUSED, FOUND, NOTHING, PLAN_ONLY = 0, 2, 3, 4, 5
 # The Terraform module has the same values. tests/test_expire_once.py fails if they differ.
 TAG_KEY = "expire-once"
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-DRY_RUN_PREFIX = "expire-once-dry-run-"
-# EC2 picks snapshot IDs at random, 17 hex digits, so it makes one in this range about once in 16^12.
-EBS_DRY_RUN_PREFIX = "snap-000000000000"
+SELF_TEST_PREFIX = "expire-once-self-test-"
+# EC2 picks IDs at random, 17 hex digits, so it makes one in this range about once in 16^12.
+EBS_SELF_TEST_PREFIX = "snap-000000000000"
+VOLUME_SELF_TEST_PREFIX = "vol-000000000000"
 GROUP_PATTERN = re.compile(r"[0-9A-Za-z_-]{1,40}", re.ASCII)
 
 # The tag is "<group>@<UTC time>". Each group's role allows a delete only for a tag that starts
@@ -84,16 +86,16 @@ GRACE = timedelta(minutes=5)
 RETRIES = {"MaximumRetryAttempts": 3, "MaximumEventAgeInSeconds": 3600}
 NO_RETRIES = {"MaximumRetryAttempts": 0, "MaximumEventAgeInSeconds": 300}
 
-# What a dry run waits for: the schedule gone, the alarm on, and the call in CloudTrail.
-DRY_RUN_SIGNS = ("schedule", "alarm", "call")
+# What a self-test waits for: the schedule gone, the alarm on, and the call in CloudTrail.
+SELF_TEST_SIGNS = ("schedule", "alarm", "call")
 
-# The schedule's Description records the snapshot it was made for, and the run that made it.
+# The schedule's Description records the resource it was made for, and the run that made it.
 # Records made before EBS snapshots were a type say dbi= where they now say source=.
 EXPIRY_RECORD = re.compile(r"expire-once (\S+) created=(\S+) (?:dbi|source)=(\S+) run=([0-9a-f]{8})", re.ASCII)
-DRY_RUN_RECORD = re.compile(r"expire-once dry-run (\S+) run=([0-9a-f]{8})", re.ASCII)
+SELF_TEST_RECORD = re.compile(r"expire-once self-test (\S+) run=([0-9a-f]{8})", re.ASCII)
 
 WHEN_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})?)?", re.ASCII)
-WHEN_FORMS = "YYYY-MM-DD (noon), or YYYY-MM-DDTHH:MM with an optional Z or +HH:MM"
+WHEN_FORMS = "YYYY-MM-DD (noon), or YYYY-MM-DDTHH:MM with an optional UTC offset such as -06:00"
 AT_PATTERN = re.compile(r"at\(([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})\)", re.ASCII)
 
 
@@ -138,7 +140,7 @@ class Resource:
     kind: str
     status: str
     created: datetime | None
-    source: str  # what it is a snapshot of: an RDS DbiResourceId, or an EBS volume ID
+    source: str  # what it was made from: an RDS DbiResourceId, an EBS volume ID, or a snapshot ID
     size: str
     tags: dict[str, str]
     owner: str = ""  # the account that owns it, for a type whose ARN does not say
@@ -155,25 +157,26 @@ class Resource:
 
 
 @dataclass(frozen=True)
-class SnapshotType:
+class ResourceType:
     """What every type has. A subclass reads one service's API: _describe, _name, _resource, all,
-    _shared_with, not_found, elsewhere, untag_hint, tag, untag and read_tag."""
+    not_found, elsewhere, untag_hint, tag, untag and read_tag."""
 
     key: str  # the subcommand, and the start of the schedule's name
     target: str  # the universal target's service:apiAction
     input_key: str  # the target's one input, in the AWS SDK for Java 2 spelling
     iam_action: str  # what the delete role needs
-    dry_run_error: str  # the error the delete API gives for a name that does not exist
+    self_test_error: str  # the error the delete API gives for a name that does not exist
 
     api: ClassVar[str]  # the service, as messages name it
-    ready: ClassVar[str]  # the status of a snapshot that can be deleted
+    ready: ClassVar[str]  # the status of a resource that can be deleted
+    in_use: ClassVar[str] = ""  # the status that means somebody uses it again
     name_pattern: ClassVar[re.Pattern]
     name_rule: ClassVar[str]  # name_pattern in words
     colon: ClassVar[str]  # what a name with a colon is
-    reserved_prefix: ClassVar[str]  # the dry run's names
-    dry_run_digits: ClassVar[int]  # random hex digits after the prefix
-    untagged_allow: ClassVar[bool]  # the module's role may delete the dry run's names with no tag
-    dry_run_limit: ClassVar[str] = ""  # what a dry run that passes does not prove
+    reserved_prefix: ClassVar[str]  # the self-test's names
+    self_test_digits: ClassVar[int]  # random hex digits after the prefix
+    untagged_allow: ClassVar[bool]  # the module's role may delete the self-test's names with no tag
+    self_test_limit: ClassVar[str] = ""  # what a self-test that passes does not prove
 
     @property
     def event(self) -> str:
@@ -187,8 +190,8 @@ class SnapshotType:
     def reserved(self, name: str) -> bool:
         return name.startswith(self.reserved_prefix)
 
-    def dry_run_name(self) -> str:
-        digits = secrets.token_hex((self.dry_run_digits + 1) // 2)[: self.dry_run_digits]
+    def self_test_name(self) -> str:
+        digits = secrets.token_hex((self.self_test_digits + 1) // 2)[: self.self_test_digits]
         return f"{self.reserved_prefix}{digits}"
 
     def get(self, client, name: str) -> Resource | None:
@@ -198,13 +201,35 @@ class SnapshotType:
         try:
             found = self._describe(client, name)
         except ClientError as error:
-            if self.not_found(error):
+            if self.not_found(error) or self.malformed(error):
                 return None
             raise
         rows = [row for row in found if self.canonical(self._name(row)) == name]
         if len(rows) > 1:
-            raise Refused(f"{self.api} returned {len(rows)} snapshots named {name}")
+            raise Refused(f"{self.api} returned {len(rows)} {self.key}s named {name}")
         return self._resource(client, rows[0]) if rows else None
+
+    def malformed(self, error: BaseException) -> bool:
+        """The service says that no resource can have this name."""
+        return False
+
+    def unused_self_test_name(self, client) -> str:
+        """A name for the delete to miss. EC2 calls about half of all made-up IDs malformed, and a delete
+        would then say that instead of "not found". So take one that EC2 has just looked up."""
+        tries = 40
+        for _ in range(tries):
+            name = self.self_test_name()
+            try:
+                self._describe(client, name)
+            except ClientError as error:
+                if self.malformed(error):
+                    continue
+                if not self.not_found(error):
+                    raise
+            if self.get(client, name) is not None:
+                raise Refused(f"{self.key} {name} exists, and the self-test would delete it")
+            return name
+        raise Refused(f"{self.api} accepted none of {tries} made-up names for {self.key}")
 
     def refusals(self, client, resource: Resource) -> list[str]:
         if resource.kind != "manual":
@@ -221,12 +246,19 @@ class SnapshotType:
             reasons.append("it is shared with another account")
         return reasons + self._more_refusals(client, resource)
 
+    def _shared_with(self, client, resource: Resource) -> list[str]:
+        return []
+
     def _more_refusals(self, client, resource: Resource) -> list[str]:
+        return []
+
+    def warnings(self, client, resource: Resource) -> list[str]:
+        """What a person must know before --yes, and the tool cannot decide."""
         return []
 
 
 @dataclass(frozen=True)
-class RdsSnapshotType(SnapshotType):
+class RdsSnapshotType(ResourceType):
     """Any RDS snapshot API shaped like DescribeDBSnapshots. `noun` names that shape."""
 
     noun: str  # DBSnapshot: Describe<noun>s, <noun>Identifier, <noun>Arn
@@ -238,8 +270,8 @@ class RdsSnapshotType(SnapshotType):
     name_pattern: ClassVar[re.Pattern] = re.compile(r"[a-z][a-z0-9-]{0,254}", re.ASCII)
     name_rule: ClassVar[str] = "a letter, then letters, digits or hyphens"
     colon: ClassVar[str] = "is an ARN or a snapshot that RDS or AWS Backup owns"
-    reserved_prefix: ClassVar[str] = DRY_RUN_PREFIX
-    dry_run_digits: ClassVar[int] = 12
+    reserved_prefix: ClassVar[str] = SELF_TEST_PREFIX
+    self_test_digits: ClassVar[int] = 12
     untagged_allow: ClassVar[bool] = True
 
     def canonical(self, name: str) -> str:
@@ -301,23 +333,47 @@ class RdsSnapshotType(SnapshotType):
 
 
 @dataclass(frozen=True)
-class EbsSnapshotType(SnapshotType):
-    """EBS snapshots, through EC2. The name is the snapshot ID, which EC2 never gives out twice."""
+class Ec2Type(ResourceType):
+    """What EC2 resources share. The name is the ID, which EC2 never gives out twice."""
 
     service: str = "ec2"
 
     api: ClassVar[str] = "EC2"
+    self_test_digits: ClassVar[int] = 5
+    # EC2 looks up the ID before it checks the role, so an allow for the self-test's IDs would add nothing.
+    untagged_allow: ClassVar[bool] = False
+    self_test_limit: ClassVar[str] = (
+        "this does not prove that the role may delete: EC2 looks up the ID before it checks the role"
+    )
+
+    def untag_hint(self, name: str) -> str:
+        return f"aws ec2 delete-tags --resources {name} --tags Key={TAG_KEY}"
+
+    @staticmethod
+    def _id(arn: str) -> str:
+        return arn.rpartition("/")[2]
+
+    def tag(self, client, arn: str, value: str) -> None:
+        client.create_tags(Resources=[self._id(arn)], Tags=[{"Key": TAG_KEY, "Value": value}])
+
+    def untag(self, client, arn: str, keys: list[str]) -> None:
+        client.delete_tags(Resources=[self._id(arn)], Tags=[{"Key": key} for key in keys])
+
+    def read_tag(self, client, arn: str) -> str | None:
+        rows = self._describe(client, self._id(arn))
+        found = (tag.get("Value", "") for row in rows for tag in row.get("Tags", []) if tag["Key"] == TAG_KEY)
+        return next(found, None)
+
+
+@dataclass(frozen=True)
+class EbsSnapshotType(Ec2Type):
+    """EBS snapshots."""
+
     ready: ClassVar[str] = "completed"
     name_pattern: ClassVar[re.Pattern] = re.compile(r"snap-(?:[0-9a-f]{8}|[0-9a-f]{17})", re.ASCII)
     name_rule: ClassVar[str] = "snap- and 8 or 17 hex digits in lower case"
     colon: ClassVar[str] = "is an ARN: give the snapshot ID"
-    reserved_prefix: ClassVar[str] = EBS_DRY_RUN_PREFIX
-    dry_run_digits: ClassVar[int] = 5
-    # EC2 looks up the ID before it checks the role, so an allow for the dry run's IDs would add nothing.
-    untagged_allow: ClassVar[bool] = False
-    dry_run_limit: ClassVar[str] = (
-        "this does not prove that the role may delete: EC2 looks up the ID before it checks the role"
-    )
+    reserved_prefix: ClassVar[str] = EBS_SELF_TEST_PREFIX
     # These services tag what they make, and the module's role is denied a snapshot with either tag.
     makers: ClassVar[dict[str, str]] = {
         "aws:dlm:lifecycle-policy-id": "made by Data Lifecycle Manager",
@@ -327,16 +383,12 @@ class EbsSnapshotType(SnapshotType):
     def not_found(self, error: BaseException) -> bool:
         return code_of(error) == "InvalidSnapshot.NotFound"
 
+    def malformed(self, error: BaseException) -> bool:
+        return code_of(error) == "InvalidSnapshotID.Malformed"
+
     def elsewhere(self, resource: Resource, region: str, account: str) -> bool:
         # An EC2 snapshot ARN has no account in it, so the owner says whose it is.
         return resource.arn.split(":")[3:5] != [region, ""] or resource.owner != account
-
-    def untag_hint(self, name: str) -> str:
-        return f"aws ec2 delete-tags --resources {name} --tags Key={TAG_KEY}"
-
-    @staticmethod
-    def _id(arn: str) -> str:
-        return arn.rpartition("/")[2]
 
     def _describe(self, client, name: str) -> list[dict]:
         return client.describe_snapshots(SnapshotIds=[name], OwnerIds=["self"])["Snapshots"]
@@ -379,16 +431,66 @@ class EbsSnapshotType(SnapshotType):
         images = sorted(image["ImageId"] for page in pages for image in page["Images"])
         return [f"it backs {', '.join(images)}, and EC2 does not delete it while an image uses it"] if images else []
 
-    def tag(self, client, arn: str, value: str) -> None:
-        client.create_tags(Resources=[self._id(arn)], Tags=[{"Key": TAG_KEY, "Value": value}])
 
-    def untag(self, client, arn: str, keys: list[str]) -> None:
-        client.delete_tags(Resources=[self._id(arn)], Tags=[{"Key": key} for key in keys])
+@dataclass(frozen=True)
+class EbsVolumeType(Ec2Type):
+    """EBS volumes. EC2 refuses to delete an attached one, so only a detached one can expire."""
 
-    def read_tag(self, client, arn: str) -> str | None:
-        rows = client.describe_snapshots(SnapshotIds=[self._id(arn)], OwnerIds=["self"])["Snapshots"]
-        found = (tag.get("Value", "") for row in rows for tag in row.get("Tags", []) if tag["Key"] == TAG_KEY)
-        return next(found, None)
+    ready: ClassVar[str] = "available"
+    in_use: ClassVar[str] = "in-use"
+    name_pattern: ClassVar[re.Pattern] = re.compile(r"vol-(?:[0-9a-f]{8}|[0-9a-f]{17})", re.ASCII)
+    name_rule: ClassVar[str] = "vol- and 8 or 17 hex digits in lower case"
+    colon: ClassVar[str] = "is an ARN: give the volume ID"
+    reserved_prefix: ClassVar[str] = VOLUME_SELF_TEST_PREFIX
+
+    def not_found(self, error: BaseException) -> bool:
+        return code_of(error) == "InvalidVolume.NotFound"
+
+    def malformed(self, error: BaseException) -> bool:
+        return code_of(error) == "InvalidParameterValue" and "vol-" in str(error)
+
+    def elsewhere(self, resource: Resource, region: str, account: str) -> bool:
+        return resource.arn.split(":")[3:5] != [region, account]
+
+    def _describe(self, client, name: str) -> list[dict]:
+        return client.describe_volumes(VolumeIds=[name])["Volumes"]
+
+    def _name(self, raw: dict) -> str:
+        return raw["VolumeId"]
+
+    def _resource(self, client, raw: dict) -> Resource:
+        operator = raw.get("Operator", {})
+        return Resource(
+            name=raw["VolumeId"],
+            arn=raw.get("VolumeArn", ""),
+            kind=f"managed by {operator.get('Principal', 'an AWS service')}" if operator.get("Managed") else "manual",
+            status=raw.get("State", "unknown"),
+            created=raw.get("CreateTime"),
+            source=raw.get("SnapshotId") or "-",
+            size=f"{raw.get('Size', '?')} GiB {raw.get('VolumeType', '')}".rstrip(),
+            tags={tag["Key"]: tag.get("Value", "") for tag in raw.get("Tags", [])},
+            owner=raw.get("OwnerId", ""),
+        )
+
+    def all(self, client):
+        pages = client.get_paginator("describe_volumes")
+        for page in pages.paginate(PaginationConfig={"PageSize": 1000}):
+            yield from (self._resource(client, raw) for raw in page["Volumes"])
+
+    def warnings(self, client, resource: Resource) -> list[str]:
+        found = []
+        if claim := resource.tags.get("kubernetes.io/created-for/pvc/name"):
+            space = resource.tags.get("kubernetes.io/created-for/pvc/namespace", "?")
+            found.append(
+                f"the Kubernetes claim {space}/{claim} made it. A volume whose pod or node is stopped also reads"
+                " available: check that no claim uses it"
+            )
+        pages = client.get_paginator("describe_snapshots").paginate(
+            OwnerIds=["self"], Filters=[{"Name": "volume-id", "Values": [resource.name]}]
+        )
+        if not any(row["State"] == "completed" for page in pages for row in page["Snapshots"]):
+            found.append("no completed snapshot of it exists here: the delete loses its data")
+        return found
 
 
 TYPES = {
@@ -400,20 +502,27 @@ TYPES = {
             target="rds:deleteDBSnapshot",
             input_key="DbSnapshotIdentifier",
             iam_action="rds:DeleteDBSnapshot",
-            dry_run_error="DBSnapshotNotFound",
+            self_test_error="DBSnapshotNotFound",
         ),
         EbsSnapshotType(
             key="ebs-snapshot",
             target="ec2:deleteSnapshot",
             input_key="SnapshotId",
             iam_action="ec2:DeleteSnapshot",
-            dry_run_error="InvalidSnapshot.NotFound",
+            self_test_error="InvalidSnapshot.NotFound",
+        ),
+        EbsVolumeType(
+            key="ebs-volume",
+            target="ec2:deleteVolume",
+            input_key="VolumeId",
+            iam_action="ec2:DeleteVolume",
+            self_test_error="InvalidVolume.NotFound",
         ),
     )
 }
 
 
-def checked_name(kind: SnapshotType, text: str, reserved_ok: bool = False) -> str:
+def checked_name(kind: ResourceType, text: str, reserved_ok: bool = False) -> str:
     name = kind.canonical(text)
     if not name:
         raise Refused("the name is empty")
@@ -422,27 +531,18 @@ def checked_name(kind: SnapshotType, text: str, reserved_ok: bool = False) -> st
     if not kind.name_pattern.fullmatch(name):
         raise Refused(f"{text!r} is not a name for {kind.key}: {kind.name_rule}")
     if kind.reserved(name) and not reserved_ok:
-        raise Refused(f"names that start with {kind.reserved_prefix} are reserved for the dry run")
+        raise Refused(f"names that start with {kind.reserved_prefix} are reserved for the self-test")
     return name
 
 
 # ------------------------------------------------------------------- the account
 
 
-def resolve_region(flag: str | None) -> str:
-    """--region, else AWS_REGION, else boto3's own lookup. Refuse when AWS_REGION and boto3 disagree."""
-    if flag is not None:
-        if not flag:
-            raise Refused("--region is empty")
-        return flag
-    named = os.environ.get("AWS_REGION") or None
-    lookup = boto3.Session().region_name  # AWS_DEFAULT_REGION, then the profile
-    if named and lookup and named != lookup:
-        raise Refused(f"AWS_REGION is {named} but AWS_DEFAULT_REGION or the profile says {lookup}: pass --region")
-    region = named or lookup
-    if not region:
-        raise Refused("no Region: pass --region or set AWS_REGION")
-    return region
+def profile_used(session: boto3.Session) -> str | None:
+    """The profile that AWS_PROFILE chose, or None when the credentials come from somewhere else."""
+    if os.environ.get("AWS_ACCESS_KEY_ID") or os.environ.get("AWS_WEB_IDENTITY_TOKEN_FILE"):
+        return None  # these win over AWS_PROFILE
+    return None if session.profile_name == "default" else session.profile_name
 
 
 @dataclass
@@ -453,27 +553,24 @@ class Context:
     partition: str
     group: str
     now: datetime
+    profile: str | None = None  # for the commands this tool prints
     _clients: dict = field(default_factory=dict)
 
     @classmethod
-    def build(cls, group: str, region: str | None, expect: str | None, now: datetime) -> Context:
+    def build(cls, group: str, region: str | None, now: datetime, profile: str | None = None) -> Context:
         if not GROUP_PATTERN.fullmatch(group) or group == "default":
             raise Refused(f"--group {group!r}: use the module's name, 1 to 40 letters, digits, hyphens or underscores")
-        region = resolve_region(region)
-        session = boto3.Session(region_name=region)
+        if profile == "":
+            raise Refused("--profile is empty")
+        if region == "":
+            raise Refused("--region is empty")
+        session = chain.session(profile=profile, region=region)
+        region = session.region_name
+        if not region:
+            raise Refused("no Region: pass --region or set AWS_REGION")
+        profile = profile or profile_used(session)
         caller = session.client("sts", region_name=region).get_caller_identity()
-        self = cls(session, region, caller["Account"], caller["Arn"].split(":")[1], group, now)
-        if expect is not None:
-            account, slash, want_region = expect.partition("/")
-            if not re.fullmatch(r"[0-9]{12}", account, re.ASCII):
-                raise Refused(f"--account {expect!r} does not start with a 12-digit account ID")
-            if slash and not want_region:
-                raise Refused(f"--account {expect!r} has a slash and no Region after it")
-            if account != self.account:
-                raise Refused(f"these credentials are for account {self.account}, not {account}")
-            if slash and want_region != self.region:
-                raise Refused(f"the Region is {self.region}, not {want_region}")
-        return self
+        return cls(session, region, caller["Account"], caller["Arn"].split(":")[1], group, now, profile)
 
     def client(self, service: str):
         if service not in self._clients:
@@ -489,10 +586,12 @@ class Context:
         return [f"{self.group}-{metric}" for metric in ALARM_METRICS]
 
 
-def cancel_command(ctx: Context, kind: SnapshotType, name: str, group: str | None = None) -> str:
-    """The whole command, so a pasted copy acts on the same account, Region and group."""
+def cancel_command(ctx: Context, kind: ResourceType, name: str, group: str | None = None) -> str:
+    """The whole command, so a pasted copy uses the same profile, Region and group."""
     group = group or ctx.group
-    where = ["--type", kind.key, "--group", group, "--region", ctx.region, "--account", f"{ctx.account}/{ctx.region}"]
+    where = ["--type", kind.key, "--group", group, "--region", ctx.region]
+    if ctx.profile:
+        where += ["--profile", ctx.profile]
     return shlex.join(["expire-once", "cancel", name, *where, "--yes"])
 
 
@@ -584,7 +683,7 @@ def topic_problem(ctx: Context, topic: str) -> str | None:
 # --------------------------------------------------------------------- schedules
 
 
-def schedule_name(kind: SnapshotType, name: str) -> str:
+def schedule_name(kind: ResourceType, name: str) -> str:
     """At most 64 legal characters, unique per type and full resource name."""
     digest = hashlib.sha256(f"{kind.key}\n{name}".encode()).hexdigest()[:16]
     slug = re.sub(r"[^0-9A-Za-z_.-]", "-", f"{kind.key}-{name}")[: 64 - 17]
@@ -595,12 +694,12 @@ def stamp(when: datetime) -> str:
     return f"{when.astimezone(UTC):%Y-%m-%dT%H:%M:%S.%fZ}"
 
 
-def expiry_record(kind: SnapshotType, resource: Resource, run: str) -> str:
+def expiry_record(kind: ResourceType, resource: Resource, run: str) -> str:
     return f"{TAG_KEY} {kind.key} created={stamp(resource.created)} source={resource.source} run={run}"
 
 
-def dry_run_record(kind: SnapshotType, run: str) -> str:
-    return f"{TAG_KEY} dry-run {kind.key} run={run}"
+def self_test_record(kind: ResourceType, run: str) -> str:
+    return f"{TAG_KEY} self-test {kind.key} run={run}"
 
 
 def schedule_request(
@@ -767,7 +866,9 @@ def show(when: datetime, zone: ZoneInfo) -> str:
 
 def cmd_expire(ctx: Context, args) -> int:
     kind, zone = TYPES[args.command], get_zone(args.tz)
-    when = parse_when(args.on, args.tz, ctx.now)
+    if args.when is not None and args.on is not None:
+        raise Refused("two dates: give the date after the name, or with --on, not both")
+    when = parse_when(args.when if args.on is None else args.on, args.tz, ctx.now)
     name = checked_name(kind, args.name)
 
     role_arn, reasons, warnings = check_setup(ctx)
@@ -781,6 +882,7 @@ def cmd_expire(ctx: Context, args) -> int:
         owner = f", owned by {resource.owner}," if resource.owner else ""
         reasons.append(f"{resource.arn}{owner} is not in {ctx.account} {ctx.region}")
     reasons += kind.refusals(client, resource)
+    warnings += kind.warnings(client, resource)
     title = schedule_name(kind, resource.name)
     if get_schedule(ctx, title) is not None:
         reasons.append(f"schedule {title} already exists")
@@ -972,11 +1074,11 @@ def cmd_cancel(ctx: Context, args) -> int:
     if problems:
         return REFUSED
     if schedule is None and not kind.reserved(name):
-        say("note", f"no {TAG_KEY} role deletes a snapshot without its own group's tag")
+        say("note", f"no {TAG_KEY} role deletes anything without its own group's tag")
     fires = fire_time(schedule) if schedule else None
     if fires is not None and fires <= ctx.now:
         utc, retry_end = get_zone("UTC"), fires + timedelta(seconds=RETRIES["MaximumEventAgeInSeconds"])
-        say("note", f"the call was due at {show(fires, utc)}; look at the snapshot again after {show(retry_end, utc)}")
+        say("note", f"the call was due at {show(fires, utc)}; look at it again after {show(retry_end, utc)}")
     if resource is None:
         say("cancelled", f"no schedule remains; {kind.key} {name} does not exist")
     elif schedule is None:
@@ -990,7 +1092,7 @@ def cmd_cancel(ctx: Context, args) -> int:
 class Pair:
     """A tagged resource, its schedule, or both. For a schedule alone, `resource` is what has the name now."""
 
-    kind: SnapshotType | None
+    kind: ResourceType | None
     name: str
     resource: Resource | None = None
     schedule: dict | None = None
@@ -1003,7 +1105,7 @@ class Finding:
     problem: bool = True
 
 
-def pairs(ctx: Context) -> tuple[list[Pair], list[tuple[SnapshotType, Resource]]]:
+def pairs(ctx: Context) -> tuple[list[Pair], list[tuple[ResourceType, Resource]]]:
     """Every tagged resource and schedule in the group, and every resource the role may delete untagged."""
     found: dict[str, Pair] = {}
     reserved = []
@@ -1038,7 +1140,7 @@ def schedule_names(ctx: Context) -> list[str]:
         raise
 
 
-def target_of(schedule: dict) -> tuple[SnapshotType | None, str]:
+def target_of(schedule: dict) -> tuple[ResourceType | None, str]:
     target = schedule.get("Target", {})
     given = load_json(target.get("Input"))
     for kind in TYPES.values():
@@ -1051,9 +1153,9 @@ def due(when: datetime | None, now: datetime) -> bool:
     return when is not None and when <= now < when + GRACE
 
 
-def is_dry_run(ctx: Context, pair: Pair, role_arn: str) -> bool:
-    """Exactly the schedule `dry-run` makes, and nothing else with a reserved name."""
-    record = DRY_RUN_RECORD.fullmatch((pair.schedule or {}).get("Description", ""))
+def is_self_test(ctx: Context, pair: Pair, role_arn: str) -> bool:
+    """Exactly the schedule `self-test` makes, and nothing else with a reserved name."""
+    record = SELF_TEST_RECORD.fullmatch((pair.schedule or {}).get("Description", ""))
     fires = fire_time(pair.schedule or {})
     if not (pair.kind and record and record[1] == pair.kind.key and fires):
         return False
@@ -1065,10 +1167,10 @@ def is_dry_run(ctx: Context, pair: Pair, role_arn: str) -> bool:
 
 def problem_with(ctx: Context, pair: Pair, role_arn: str, groups: dict[str, bool]) -> Finding | None:
     title, schedule, resource = pair.schedule_name, pair.schedule, pair.resource
-    if schedule is not None and is_dry_run(ctx, pair, role_arn):
+    if schedule is not None and is_self_test(ctx, pair, role_arn):
         fires = fire_time(schedule)
         return (
-            None if ctx.now < fires + GRACE else Finding(f"STUCK DRY RUN: schedule {title} was due at {stamp(fires)}")
+            None if ctx.now < fires + GRACE else Finding(f"STUCK SELF-TEST: schedule {title} was due at {stamp(fires)}")
         )
     if pair.kind is None or title != schedule_name(pair.kind, pair.name):
         return Finding(f"UNKNOWN: this tool did not make schedule {title}")
@@ -1096,6 +1198,12 @@ def problem_with(ctx: Context, pair: Pair, role_arn: str, groups: dict[str, bool
         if not groups[tag.group]:
             return Finding(f"ORPHAN TAG: the tag is for group {tag.group}, which does not exist here")
         return Finding(f"in group {tag.group}: run expire-once verify --group {tag.group}", problem=False)
+    if resource.status == pair.kind.in_use:
+        command = cancel_command(ctx, pair.kind, pair.name)
+        return Finding(
+            "IN USE: the delete fails while it is attached, and deletes it if it is detached then."
+            f" To keep it: {command}"
+        )
     if due(tag.when, ctx.now):
         return None
     if tag.when <= ctx.now:
@@ -1110,13 +1218,13 @@ def problem_with(ctx: Context, pair: Pair, role_arn: str, groups: dict[str, bool
         now_is = (stamp(resource.created) if resource.created else "-", resource.source)
         if made_for != now_is:
             return Finding(
-                f"REPLACED: the schedule was made for the snapshot created {record[2]} ({record[3]}); this one"
+                f"REPLACED: the schedule was made for the one created {record[2]} ({record[3]}); this one"
                 f" was created {now_is[0]} ({now_is[1]}), and the call would delete it"
             )
     want = schedule_request(ctx, pair.kind, pair.name, tag.when, role_arn, RETRIES, title, "")
     wrong = differences(want, schedule)
     if record is None or record[1] != pair.kind.key:
-        wrong.append("its description does not record which snapshot it was made for")
+        wrong.append("its description does not record what it was made for")
     return Finding(f"WRONG SCHEDULE: {'; '.join(wrong)}") if wrong else None
 
 
@@ -1171,7 +1279,7 @@ def cmd_verify(ctx: Context, args) -> int:
     return FOUND if bad or missing else DONE
 
 
-def cmd_dry_run(ctx: Context, args) -> int:
+def cmd_self_test(ctx: Context, args) -> int:
     """Make the real call, through the real role, for a name that does not exist."""
     kind = TYPES[args.type]
     role_arn, reasons, warnings = check_setup(ctx)
@@ -1179,21 +1287,23 @@ def cmd_dry_run(ctx: Context, args) -> int:
         raise Refused(*reasons)
     if alarm_state(ctx) == "ALARM":
         raise Refused(f"alarm {ctx.alarm_names[0]} is already in ALARM, so this run could not see it fire")
-    name = kind.dry_run_name()
-    if kind.get(ctx.client(kind.service), name) is not None:
-        raise Refused(f"{kind.key} {name} exists, and the dry run would delete it")
+    name = kind.unused_self_test_name(ctx.client(kind.service))
     start = ctx.now
     when = (start + timedelta(minutes=3)).replace(second=0, microsecond=0)
     title = schedule_name(kind, name)
     request = schedule_request(
-        ctx, kind, name, when, role_arn, NO_RETRIES, title, dry_run_record(kind, secrets.token_hex(4))
+        ctx, kind, name, when, role_arn, NO_RETRIES, title, self_test_record(kind, secrets.token_hex(4))
     )
     say("account", f"{ctx.account} ({ctx.partition})")
     say("region", ctx.region)
     say("calls", f"{kind.iam_action} on {name}, which does not exist")
     say("at", show(when, get_zone("UTC")))
     say("schedule", f"{ctx.group}/{title}")
-    say("expects", f"{kind.dry_run_error}, two alarms, and no schedule left")
+    say("expects", f"{kind.self_test_error}, two alarms, and no schedule left")
+    say("warning", "this makes a real delete call that fails, and CloudTrail records the failed delete")
+    say("warning", "two alarms go off; tell the people they notify, and your security team, first")
+    if kind.self_test_limit:
+        say("limit", kind.self_test_limit)
     for line in warnings:
         say("warning", line)
     if not args.yes:
@@ -1201,14 +1311,14 @@ def cmd_dry_run(ctx: Context, args) -> int:
         return PLAN_ONLY
 
     # Once before anything is made, so a missing permission shows now and not after the wait.
-    dry_run_call(ctx, kind, name, start)
+    self_test_call(ctx, kind, name, start)
     seen: dict[str, str] = {}
     deadline = time.monotonic() + args.wait * 60
     try:
         ctx.client("scheduler").create_schedule(**request)
         while True:
-            observe_dry_run(ctx, kind, name, title, start, seen)
-            missing = [sign for sign in DRY_RUN_SIGNS if sign not in seen]
+            observe_self_test(ctx, kind, name, title, start, seen)
+            missing = [sign for sign in SELF_TEST_SIGNS if sign not in seen]
             if not missing or time.monotonic() >= deadline:
                 break
             say("waiting", ", ".join(missing))
@@ -1217,17 +1327,17 @@ def cmd_dry_run(ctx: Context, args) -> int:
         if get_schedule(ctx, title) is not None:
             delete_schedule(ctx, title)
             say("removed", f"schedule {title}, which had not fired")
-    for sign in DRY_RUN_SIGNS:
+    for sign in SELF_TEST_SIGNS:
         say(sign, seen.get(sign, f"not seen in {args.wait} minutes"))
     # CloudTrail may write an EC2 error code with "Client." in front.
-    passed = not missing and seen["call"].removeprefix("Client.").startswith(kind.dry_run_error)
+    passed = not missing and seen["call"].removeprefix("Client.").startswith(kind.self_test_error)
     say("passed" if passed else "FAILED")
-    if passed and kind.dry_run_limit:
-        say("limit", kind.dry_run_limit)
+    if passed and kind.self_test_limit:
+        say("limit", kind.self_test_limit)
     return DONE if passed else FOUND
 
 
-def observe_dry_run(ctx: Context, kind, name: str, title: str, start: datetime, seen: dict[str, str]) -> None:
+def observe_self_test(ctx: Context, kind, name: str, title: str, start: datetime, seen: dict[str, str]) -> None:
     # Gone counts only after it was there: a new schedule can take a moment to be readable.
     there = get_schedule(ctx, title) is not None
     if there:
@@ -1236,7 +1346,7 @@ def observe_dry_run(ctx: Context, kind, name: str, title: str, start: datetime, 
         seen["schedule"] = "deleted itself"
     if "alarm" not in seen and alarm_state(ctx) == "ALARM":
         seen["alarm"] = f"{ctx.alarm_names[0]} went to ALARM"
-    if "call" not in seen and (outcome := dry_run_call(ctx, kind, name, start)):
+    if "call" not in seen and (outcome := self_test_call(ctx, kind, name, start)):
         seen["call"] = outcome
 
 
@@ -1245,7 +1355,7 @@ def alarm_state(ctx: Context) -> str | None:
     return rows[0]["StateValue"] if rows else None
 
 
-def dry_run_call(ctx: Context, kind, name: str, start: datetime) -> str | None:
+def self_test_call(ctx: Context, kind, name: str, start: datetime) -> str | None:
     """The outcome of the delete call in CloudTrail. A denied call has no request parameters, only a message."""
     pages = (
         ctx.client("cloudtrail")
@@ -1266,26 +1376,37 @@ def dry_run_call(ctx: Context, kind, name: str, start: datetime) -> str | None:
 # -------------------------------------------------------------------------- main
 
 
+class InsteadOf(argparse.Action):
+    """A flag that gives what a required word would, so the word may be left out."""
+
+    def __init__(self, *args, word: argparse.Action, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.word = word
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        self.word.required = False
+        setattr(namespace, self.dest, values)
+
+
 def build_parser() -> argparse.ArgumentParser:
     def parser(**kwargs) -> argparse.ArgumentParser:
         return argparse.ArgumentParser(allow_abbrev=False, **kwargs)
 
     common = parser(add_help=False)
     common.add_argument("--group", default="expire-once", help="the module's name (default: expire-once)")
-    common.add_argument("--region", help="default: AWS_REGION, then AWS_DEFAULT_REGION or the profile")
-    common.add_argument(
-        "--account",
-        metavar="ID[/REGION]",
-        help="refuse unless the credentials are for this account, and this Region if given",
-    )
+    chain.add_aws_args(common)
     yes = parser(add_help=False)
     yes.add_argument("--yes", action="store_true", help="do it; without this the command only prints")
     zone = parser(add_help=False)
-    zone.add_argument("--tz", default="UTC", help="time zone, such as America/Chicago (default: UTC)")
+    zone.add_argument(
+        "--tz",
+        default="UTC",
+        help="time zone name for dates with no offset, and for the dates it prints (default: UTC)",
+    )
     pick = parser(add_help=False)
     pick.add_argument("--type", default="rds-snapshot", choices=sorted(TYPES))
 
-    top = parser(prog="expire-once", description="Delete one AWS resource once, on a date.")
+    top = parser(prog="expire-once", description="Delete an RDS or EBS snapshot, or an EBS volume, on a date.")
     commands = top.add_subparsers(dest="command", required=True)
 
     def command(name: str, parents: list, text: str) -> argparse.ArgumentParser:
@@ -1294,7 +1415,9 @@ def build_parser() -> argparse.ArgumentParser:
     for kind in TYPES.values():
         sub = command(kind.key, [common, zone, yes], f"give one {kind.key} an expiry")
         sub.add_argument("name")
-        sub.add_argument("--on", required=True, help=f"when to delete it: {WHEN_FORMS}")
+        # Required, not nargs="?": before Python 3.13, argparse drops an optional word that follows a flag.
+        when = sub.add_argument("when", metavar="WHEN", help=f"when to delete it: {WHEN_FORMS}")
+        sub.add_argument("--on", action=InsteadOf, word=when, metavar="WHEN", help="another way to give WHEN")
         sub.set_defaults(run=cmd_expire)
     sub = command("list", [common, zone], "every tagged resource here, and every schedule in the group")
     sub.set_defaults(run=cmd_list)
@@ -1303,16 +1426,16 @@ def build_parser() -> argparse.ArgumentParser:
     sub.set_defaults(run=cmd_cancel)
     sub = command("verify", [common], "exit 3 on an expiry that was or will be missed")
     sub.set_defaults(run=cmd_verify)
-    sub = command("dry-run", [common, pick, yes], "test the whole path on a name that does not exist")
+    sub = command("self-test", [common, pick, yes], "test the whole path on a name that does not exist")
     sub.add_argument("--wait", type=int, default=20, metavar="MINUTES", help="how long to wait (default: 20)")
-    sub.set_defaults(run=cmd_dry_run)
+    sub.set_defaults(run=cmd_self_test)
     return top
 
 
 def main(argv: list[str] | None = None, now: datetime | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        ctx = Context.build(args.group, args.region, args.account, now or datetime.now(UTC))
+        ctx = Context.build(args.group, args.region, now or datetime.now(UTC), args.profile)
         return args.run(ctx, args)
     except Refused as refusal:
         for reason in refusal.args:
